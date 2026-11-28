@@ -349,6 +349,17 @@ impl AnvilApp {
         }
     }
 
+    /// Drops results after a component file changed on disk: the parts may have a new
+    /// shape even though the assembly is the same.
+    pub(super) fn interference_files_changed(&mut self) {
+        let Some(t) = self.asm.as_mut().and_then(|s| s.interference.as_mut()) else { return };
+        if t.job.is_some() || t.report.is_some() {
+            t.cancel();
+            t.clear();
+            t.note = Some("A component file changed. Calculate to check it again.".into());
+        }
+    }
+
     /// Selects a finding in the list and the view.
     pub(super) fn select_finding(&mut self, k: Option<usize>) {
         if let Some(t) = self.asm.as_mut().and_then(|s| s.interference.as_mut()) {

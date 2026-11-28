@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 
 mod assembly;
 mod autosave;
+mod bom;
+mod component_files;
 mod configs;
 mod drawing;
 mod interference;
@@ -5268,6 +5270,7 @@ impl AnvilApp {
 
         self.autosave_tick(ctx);
         self.assembly_tick(ctx);
+        self.component_files_tick(ctx);
 
         let title = self.title();
         if title != self.last_title {
