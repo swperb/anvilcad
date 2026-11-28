@@ -8,6 +8,7 @@
 
 use super::assembly::AsmSelection;
 use super::AnvilApp;
+use crate::file_error::{FileFailure, FileOp};
 use crate::theme::{self, Icon, Palette};
 use anvil_model::assembly::{BomRow, BomView};
 use eframe::egui::{
@@ -30,13 +31,11 @@ const TAIL: f32 = 20.0;
 
 /// The text of a row's cells, in column order.
 fn cells(r: &BomRow) -> [String; 5] {
-    // Assemblies have no configurations yet.
-    let configuration = if r.assembly { "" } else { r.configuration.as_deref().unwrap_or("Default") };
     [
         r.number.clone(),
         r.part_number.clone(),
         r.description.clone(),
-        configuration.to_string(),
+        r.shown_configuration().to_string(),
         r.quantity.to_string(),
     ]
 }
@@ -208,6 +207,7 @@ impl AnvilApp {
         let mut open = true;
         let mut view = s.bom_view;
         let mut clicked = None;
+        let mut export = false;
         let selection = s.selection;
         let rows: Vec<(BomRow, [String; 5])> = s.bom_rows.iter().map(|r| (r.clone(), cells(r))).collect();
         egui::Window::new("Bill of Materials").open(&mut open).resizable(true).show(ctx, |ui| {
@@ -215,6 +215,12 @@ impl AnvilApp {
                 for v in BomView::ALL {
                     ui.selectable_value(&mut view, v, v.label());
                 }
+                ui.separator();
+                export = ui
+                    .add_enabled(!rows.is_empty(), egui::Button::new("Export CSV…"))
+                    .on_hover_text("Save this view as a CSV file for a spreadsheet or ERP")
+                    .on_disabled_hover_text("Insert a component first; there is nothing to export yet")
+                    .clicked();
             });
             ui.add_space(4.0);
             if rows.is_empty() {
@@ -250,10 +256,46 @@ impl AnvilApp {
         if let Some(i) = clicked {
             self.select_bom_row(i);
         }
+        if export {
+            self.export_bom_csv();
+        }
         let Some(s) = &mut self.asm else { return };
         if !open {
             s.show_bom(false);
             self.scene_dirty = true;
+        }
+    }
+
+    /// Asks where to save the bill of materials, in the view the window shows (top level
+    /// when it is closed), and writes it there as CSV (Export Bill of Materials).
+    pub(super) fn export_bom_csv(&mut self) {
+        const TITLE: &str = "Export Bill of Materials";
+        let Some(s) = &mut self.asm else {
+            self.message = Some((TITLE.into(), "Open an assembly to export its bill of materials.".into()));
+            return;
+        };
+        let view = s.bom_view;
+        // The window's rows are current while it is open; work them out when it is not.
+        let rows = if s.bom { s.bom_rows.clone() } else { s.asm.bom(&mut s.parts, view) };
+        if rows.is_empty() {
+            self.message = Some((
+                TITLE.into(),
+                "The assembly has no components yet. Insert one, then export again.".into(),
+            ));
+            return;
+        }
+        let name = format!("{} BOM.csv", s.name());
+        let Some(path) = self.file_dialog(TITLE, || {
+            rfd::FileDialog::new()
+                .add_filter("CSV (comma separated)", &["csv"])
+                .set_file_name(name)
+                .save_file()
+        }) else {
+            return;
+        };
+        match anvil_model::assembly::save_bom_csv(&path, &rows) {
+            Ok(()) => self.status = export_status(&path, &rows, view),
+            Err(e) => self.file_failure = Some(FileFailure::io(FileOp::Export, &path, &e)),
         }
     }
 
@@ -278,6 +320,20 @@ impl AnvilApp {
             };
         }
         self.scene_dirty = true;
+    }
+}
+
+/// What the status bar says after an export.
+fn export_status(path: &std::path::Path, rows: &[BomRow], view: BomView) -> String {
+    let n = match rows.len() {
+        1 => "1 row".to_string(),
+        n => format!("{n} rows"),
+    };
+    let what = format!("Exported {n} ({}) to {}", view.label().to_lowercase(), path.display());
+    match rows.iter().filter(|r| r.error.is_some()).count() {
+        0 => what,
+        1 => format!("{what}; 1 file cannot be read, and its Error column says why"),
+        k => format!("{what}; {k} files cannot be read, and their Error column says why"),
     }
 }
 
@@ -320,5 +376,11 @@ mod tests {
         assert!(tip(&rows[1]).ends_with("This file cannot be read: p.anvprt is missing"));
         assert!(!tip(&rows[1]).contains("Click"), "nothing of it is drawn");
         assert!(tip(&rows[0]).ends_with("Click to show its one instance in the view"));
+        let to = std::path::Path::new("bom.csv");
+        assert_eq!(
+            export_status(to, &rows, BomView::Indented),
+            "Exported 3 rows (indented) to bom.csv; 1 file cannot be read, and its Error column says why"
+        );
+        assert_eq!(export_status(to, &rows[..1], BomView::TopLevel), "Exported 1 row (top level) to bom.csv");
     }
 }

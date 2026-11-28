@@ -600,6 +600,79 @@ pub struct BomRow {
     pub error: Option<String>,
 }
 
+impl BomRow {
+    /// The configuration as the BOM shows it: `Default` for a part that names none, and
+    /// nothing for a subassembly, which has no configurations yet.
+    pub fn shown_configuration(&self) -> &str {
+        if self.assembly {
+            ""
+        } else {
+            self.configuration.as_deref().unwrap_or("Default")
+        }
+    }
+}
+
+/// The header of a CSV bill of materials. `Error` is empty for a row whose file was read,
+/// and says why otherwise, so a spreadsheet shows which part numbers are only file names.
+pub const BOM_CSV_HEADER: [&str; 7] =
+    ["Item", "Part number", "Description", "Configuration", "Quantity", "File", "Error"];
+
+/// A bill of materials as CSV text (RFC 4180): a header line, then one line per row in
+/// the order given, each ending in CRLF. A field holding a comma, a double quote, a
+/// carriage return or a line feed is quoted, with its quotes doubled; others are written
+/// as they are. The text is UTF-8 with no byte order mark. Indented rows keep their
+/// number (`2.1`) in the Item column; the depth is not written separately, since the
+/// number already says it.
+pub fn bom_csv(rows: &[BomRow]) -> String {
+    fn field(out: &mut String, s: &str) {
+        if s.contains([',', '"', '\r', '\n']) {
+            out.push('"');
+            out.push_str(&s.replace('"', "\"\""));
+            out.push('"');
+        } else {
+            out.push_str(s);
+        }
+    }
+    fn record<'a>(out: &mut String, fields: impl IntoIterator<Item = &'a str>) {
+        for (k, f) in fields.into_iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            field(out, f);
+        }
+        out.push_str("\r\n");
+    }
+    let mut out = String::new();
+    record(&mut out, BOM_CSV_HEADER);
+    for r in rows {
+        let quantity = r.quantity.to_string();
+        record(
+            &mut out,
+            [
+                r.number.as_str(),
+                &r.part_number,
+                &r.description,
+                r.shown_configuration(),
+                &quantity,
+                &r.path,
+                r.error.as_deref().unwrap_or(""),
+            ],
+        );
+    }
+    out
+}
+
+/// Writes [`bom_csv`] of `rows` to `path`, through a temporary file beside it that is then
+/// renamed into place, so a failed write never leaves half a file where the old one was.
+pub fn save_bom_csv(path: &Path, rows: &[BomRow]) -> std::io::Result<()> {
+    let tmp = path.with_extension("csv.tmp");
+    let written = std::fs::write(&tmp, bom_csv(rows)).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// The outcome of solving an assembly's mates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssemblyStatus {
@@ -2093,6 +2166,100 @@ mod tests {
         // Too new for this build is refused plainly; version 1 still reads.
         let newer = text.replace("\"format_version\": 2", "\"format_version\": 3");
         assert!(matches!(Assembly::from_json(&newer), Err(FileError::TooNew(3))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn csv_row(number: &str, part_number: &str, description: &str, quantity: usize) -> BomRow {
+        BomRow {
+            item: 1,
+            number: number.into(),
+            level: number.matches('.').count(),
+            assembly: false,
+            part_number: part_number.into(),
+            description: description.into(),
+            path: format!("{part_number}.anvprt"),
+            configuration: None,
+            quantity,
+            instances: vec![vec![1]; quantity],
+            error: None,
+        }
+    }
+
+    /// Fields with commas, quotes and line breaks are quoted and their quotes doubled;
+    /// the rest are written bare, and every line ends in CRLF.
+    #[test]
+    fn bom_csv_quotes_only_what_rfc_4180_needs() {
+        let mut plate = csv_row("1", "PL-100", "Plate, 6 mm", 2);
+        plate.configuration = Some("Long \"A\"".into());
+        let mut kit = csv_row("2", "KIT-7", "", 1);
+        kit.assembly = true;
+        kit.path = "sub/kit.anvasm".into();
+        let bolt = csv_row("2.1", "M6x20", "Hex bolt\nzinc plated", 4);
+        let mut lost = csv_row("2.2", "gone", "", 1);
+        lost.error = Some("gone.anvprt is missing".into());
+        let csv = bom_csv(&[plate, kit, bolt, lost]);
+        assert_eq!(
+            csv,
+            "Item,Part number,Description,Configuration,Quantity,File,Error\r\n\
+             1,PL-100,\"Plate, 6 mm\",\"Long \"\"A\"\"\",2,PL-100.anvprt,\r\n\
+             2,KIT-7,,,1,sub/kit.anvasm,\r\n\
+             2.1,M6x20,\"Hex bolt\nzinc plated\",Default,4,M6x20.anvprt,\r\n\
+             2.2,gone,,Default,1,gone.anvprt,gone.anvprt is missing\r\n"
+        );
+        assert!(!csv.starts_with('\u{feff}'), "no byte order mark");
+        assert_eq!(bom_csv(&[]), "Item,Part number,Description,Configuration,Quantity,File,Error\r\n");
+        // A lone carriage return is quoted too.
+        let cr = csv_row("1", "a\rb", "", 1);
+        assert!(bom_csv(&[cr]).ends_with("\r\n1,\"a\rb\",,Default,1,\"a\rb.anvprt\",\r\n"));
+    }
+
+    /// The indented BOM of a real assembly goes out with its numbering, subassembly rows,
+    /// quantities per parent and a row for the file that is missing; the file is written
+    /// whole, replacing any old one, and leaves no temporary file behind.
+    #[test]
+    fn an_indented_bom_exports_to_csv_with_its_numbers_and_missing_files() {
+        let dir = temp_dir("csv");
+        block(10.0, 10.0, 10.0).save(&dir.join("sub/cube.anvprt")).expect("save part");
+        block(40.0, 30.0, 10.0).save(&dir.join("base.anvprt")).expect("save part");
+        let mut sub = Assembly::new();
+        sub.add_component("cube.anvprt", None, Frame::WORLD);
+        sub.add_component("cube.anvprt", None, Frame::WORLD);
+        sub.add_component("gone.anvprt", None, Frame::WORLD);
+        sub.save(&dir.join("sub/kit.anvasm")).expect("save sub");
+        let mut top = Assembly::new();
+        top.add_component("base.anvprt", None, Frame::WORLD);
+        top.add_component("sub/kit.anvasm", None, Frame::WORLD);
+        top.add_component("sub/kit.anvasm", None, Frame::WORLD);
+        let file = dir.join("top.anvasm");
+        top.save(&file).expect("save top");
+        let mut asm = Assembly::load(&file).expect("opens");
+        let mut parts = Parts::for_file(&file);
+        asm.solve(&mut parts);
+        let rows = asm.bom(&mut parts, BomView::Indented);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        // The reason names the folder, which differs per run; the test folder has no
+        // comma or quote in it, so the reason goes out bare.
+        let why = rows[3].error.clone().expect("gone is missing");
+        assert!(why.starts_with("gone.anvprt is missing: "), "{why}");
+        assert!(!why.contains([',', '"', '\n']), "{why}");
+        let want = format!(
+            "Item,Part number,Description,Configuration,Quantity,File,Error\r\n\
+             1,base,,Default,1,base.anvprt,\r\n\
+             2,kit,,,2,sub/kit.anvasm,\r\n\
+             2.1,cube,,Default,2,sub/cube.anvprt,\r\n\
+             2.2,gone,,Default,1,sub/gone.anvprt,{why}\r\n"
+        );
+        assert_eq!(bom_csv(&rows), want);
+
+        let out = dir.join("bom.csv");
+        std::fs::write(&out, "old").expect("an old file");
+        save_bom_csv(&out, &rows).expect("written");
+        assert_eq!(std::fs::read_to_string(&out).expect("read back"), want);
+        assert!(!dir.join("bom.csv.tmp").exists());
+        // A folder that is not there fails plainly, and leaves nothing behind.
+        let nowhere = dir.join("no-such-folder").join("bom.csv");
+        let e = save_bom_csv(&nowhere, &rows).expect_err("no folder");
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

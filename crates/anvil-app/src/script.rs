@@ -263,8 +263,9 @@ pub trait Host {
     fn interference(&mut self, spec: &InterferenceSpec) -> Result<serde_json::Value, String>;
     /// Makes a subassembly of the open assembly flexible or rigid and solves.
     fn set_flexible(&mut self, component: &str, flexible: bool) -> Result<(), String>;
-    /// The open assembly's bill of materials in a view: `top`, `parts` or `indented`.
-    fn bom(&mut self, view: &str) -> Result<serde_json::Value, String>;
+    /// The open assembly's bill of materials in a view: `top`, `parts` or `indented`;
+    /// also written to the file `csv` as CSV when that is given.
+    fn bom(&mut self, view: &str, csv: Option<&str>) -> Result<serde_json::Value, String>;
     fn set_status(&mut self, text: &str);
 }
 
@@ -1036,11 +1037,15 @@ impl Engine {
                 anvil.set(
                     "bom",
                     scope.create_function(move |lua, t: Option<Table>| {
-                        let view = match &t {
-                            Some(t) => t.get::<Option<String>>("view").map_err(|e| fail(lua_err(e)))?,
-                            None => None,
+                        let field = |k: &str| match &t {
+                            Some(t) => t.get::<Option<String>>(k).map_err(|e| fail(lua_err(e))),
+                            None => Ok(None),
                         };
-                        let rows = h.borrow_mut().bom(view.as_deref().unwrap_or("top")).map_err(fail)?;
+                        let (view, csv) = (field("view")?, field("csv")?);
+                        let rows = h
+                            .borrow_mut()
+                            .bom(view.as_deref().unwrap_or("top"), csv.as_deref())
+                            .map_err(fail)?;
                         lua.to_value(&rows)
                     })?,
                 )?;
