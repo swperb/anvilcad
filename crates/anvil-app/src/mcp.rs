@@ -406,7 +406,7 @@ impl Server {
             }
             "bill_of_materials" => {
                 let view = a.str("view")?.unwrap_or("top").to_string();
-                self.host(|h| h.bom(&view))?
+                self.host(|h| h.bom(&view, None))?
             }
             "add_mate" => {
                 let value = match a.get("value") {

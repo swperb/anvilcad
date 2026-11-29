@@ -1629,6 +1629,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The bill of materials goes out as CSV three ways: `anvil.bom{ csv = ... }`, the
+    /// window's Export CSV… button (in the view it shows) and the Export Bill of Materials
+    /// command. A cancelled dialog writes nothing; a folder that is not there is reported
+    /// plainly.
+    #[test]
+    fn the_bom_exports_to_csv() {
+        let dir = std::env::temp_dir().join(format!("anvil-bom-csv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kit")).expect("temp dir");
+        let d = dir.display().to_string().replace('\\', "/");
+        let mut h = Headless::new();
+        let r = h.command(&json!({"cmd": "lua", "code": format!(r#"
+            local s = anvil.sketch{{ plane = "front", rects = {{ {{ 0, 0, 10, 10 }} }} }}
+            anvil.extrude{{ sketch = s, depth = 10 }}
+            anvil.save("{d}/kit/cube.anvprt")
+            anvil.assembly()
+            anvil.insert{{ path = "{d}/kit/cube.anvprt" }}
+            anvil.insert{{ path = "{d}/kit/cube.anvprt", at = {{20, 0, 0}} }}
+            anvil.save("{d}/kit/kit.anvasm")
+            anvil.assembly{{ force = true }}
+            anvil.insert{{ path = "{d}/kit/cube.anvprt" }}
+            anvil.insert{{ path = "{d}/kit/kit.anvasm", at = {{0, 50, 0}} }}
+            anvil.save("{d}/top.anvasm")
+            local tree = anvil.bom{{ view = "indented", csv = "{d}/script.csv" }}
+            assert(#tree.rows == 3, "the rows still come back")
+        "#)}));
+        assert!(r.get("error").is_none(), "{r}");
+        let indented = "Item,Part number,Description,Configuration,Quantity,File,Error\r\n\
+                        1,cube,,Default,1,kit/cube.anvprt,\r\n\
+                        2,kit,,,1,kit/kit.anvasm,\r\n\
+                        2.1,cube,,Default,2,kit/cube.anvprt,\r\n";
+        assert_eq!(std::fs::read_to_string(dir.join("script.csv")).expect("written"), indented);
+        let r =
+            h.command(&json!({"cmd": "lua", "code": format!("anvil.bom{{ csv = '{d}/nowhere/x.csv' }}")}));
+        let e = r["error"].as_str().unwrap_or_default();
+        assert!(e.contains("anvil.bom: Could not export x.csv: "), "{r}");
+        assert!(!dir.join("nowhere").exists());
+
+        // The window's button exports the view it shows.
+        run(&mut h, json!({"cmd": "command", "name": "Bill of Materials"}));
+        run(&mut h, json!({"cmd": "click", "label": "Parts only"}));
+        run(&mut h, json!({"cmd": "file_dialog", "path": format!("{d}/parts.csv")}));
+        let r = run(&mut h, json!({"cmd": "click", "label": "Export CSV…"}));
+        assert_eq!(r["file_dialogs"][0]["title"], "Export Bill of Materials", "{r}");
+        let parts = "Item,Part number,Description,Configuration,Quantity,File,Error\r\n\
+                     1,cube,,Default,3,kit/cube.anvprt,\r\n";
+        assert_eq!(std::fs::read_to_string(dir.join("parts.csv")).expect("written"), parts);
+        let st = run(&mut h, json!({"cmd": "state"}));
+        let status = st["state"]["status"].as_str().unwrap_or_default();
+        assert!(status.starts_with("Exported 1 row (parts only) to "), "{status}");
+
+        // Cancelling writes nothing; a missing folder says what went wrong.
+        run(&mut h, json!({"cmd": "file_dialog", "path": null}));
+        run(&mut h, json!({"cmd": "command", "name": "Export Bill of Materials"}));
+        run(&mut h, json!({"cmd": "file_dialog", "path": format!("{d}/nowhere/parts.csv")}));
+        run(&mut h, json!({"cmd": "command", "name": "Export Bill of Materials"}));
+        let st = run(&mut h, json!({"cmd": "state"}));
+        assert_eq!(st["state"]["file_error"]["title"], "Could not export parts.csv", "{st}");
+        assert!(!dir.join("nowhere").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Issue #66: interference from a script. A 10.2 mm pin through a 10 mm hole in a
     /// 10 mm plate overlaps it by the ring between them; resting a block on the plate is
     /// touching, not an overlap.

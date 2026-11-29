@@ -32,6 +32,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("Make Flexible", "Solve the selected subassembly's own mates in the assembly"),
     ("Make Rigid", "Move the selected subassembly as one body"),
     ("Bill of Materials", "Show the assembly's parts list"),
+    ("Export Bill of Materials", "Save the assembly's parts list as a CSV file"),
     ("Interference", "Find components that overlap, touch or are too close"),
     ("Open", "Open a part, template, STEP or SOLIDWORKS file"),
     ("Save", "Save the part"),
@@ -227,6 +228,7 @@ impl AnvilApp {
                     s.show_bom(true);
                 }
             }
+            "Export Bill of Materials" => self.export_bom_csv(),
             "Open" => self.request(PendingAction::Open),
             "Save" => self.save(false),
             "Save As" => self.save(true),
@@ -1436,12 +1438,19 @@ impl Host for AppHost<'_> {
         self.app.set_flexible(id, flexible).map_err(|e| format!("{what}: {e}"))
     }
 
-    fn bom(&mut self, view: &str) -> Result<serde_json::Value, String> {
+    fn bom(&mut self, view: &str, csv: Option<&str>) -> Result<serde_json::Value, String> {
         let what = "anvil.bom";
         let v = anvil_model::assembly::BomView::from_key(view)
             .ok_or_else(|| format!("{what}: view \"{view}\" is not top, parts or indented"))?;
         let s = self.app.asm.as_mut().ok_or(format!("{what}: no assembly is open"))?;
         let rows = s.asm.bom(&mut s.parts, v);
+        if let Some(path) = csv {
+            let path = std::path::Path::new(path);
+            anvil_model::assembly::save_bom_csv(path, &rows).map_err(|e| {
+                let f = crate::file_error::FileFailure::io(crate::file_error::FileOp::Export, path, &e);
+                format!("{what}: {}", f.message())
+            })?;
+        }
         Ok(super::assembly::bom_json(v, &rows))
     }
 
