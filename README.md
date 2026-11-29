@@ -145,8 +145,11 @@ macOS the command-line tools are also inside the app, in
   placements) and reports each component as fixed `(f)`, under defined `(-)` with the
   motions left, fully defined, or over defined `(+)`; mates that conflict, or a distance or
   angle another mate already fixes, are flagged ([spec](docs/re/assemblies-and-mates.md))
-- Bill of materials: one row per part and configuration, with part number, description
-  and quantity
+- Bill of materials in top-level, parts-only and indented views, with part number,
+  description, configuration and quantity. It stays current: when a component file is
+  saved, replaced, removed or put back on disk, the assembly reads it again in the
+  background and the view, tree and BOM follow. Clicking a row highlights every instance
+  it counts, and a file that cannot be read keeps its row with the reason
 
 **Drawings**
 - Drawings (`.anvdrw`) of a part on one sheet (ISO A4 to A0 or ANSI A to E) at a scale

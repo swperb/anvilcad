@@ -766,6 +766,19 @@ AnvilCAD's names: a **subassembly** is a component whose file is an `.anvasm`; i
   child row counts it per one of its parent subassembly. Rows group identical files within
   one parent. A subassembly's part number is its own `PartNo` property or its file name,
   as for parts. Quantity multipliers, collapsing, hiding and promoting are later work.
+- **Decision (AnvilCAD's own; no source studied).** The BOM window is live. An open
+  assembly checks the files it has read, parts and subassemblies at every depth, once a
+  second; one that was saved, replaced, removed or put back is read again (parts on a
+  background thread) and the assembly is solved again, so the view, the tree and the BOM
+  follow without a Rebuild. A file is taken to have changed when its modification time
+  or length differs from when it was read. This is not an undo step; if the new files
+  move components, the assembly has unsaved changes.
+- **Decision (AnvilCAD's own).** A component whose file cannot be read keeps its row in
+  every view, marked, with the reason; in *Parts only*, a subassembly that cannot be read
+  stands in for its parts, since they cannot be listed. Clicking a row highlights every
+  component it counts, at every depth (an indented child row counts per parent but
+  highlights its instances in every parent), and selecting a component in the tree marks
+  its row.
 - **Decision.** The interference check sees through subassemblies: it checks the parts
   inside them, at every depth, against each other and against everything else, and names
   each by its path (`arm<1>/link<2>`). An option checks each top-level subassembly as one

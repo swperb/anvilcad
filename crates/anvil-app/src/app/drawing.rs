@@ -514,8 +514,8 @@ fn view_icon(role: ViewRole, projection: Projection) -> Icon {
 const INK: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
 
 impl AnvilApp {
-    /// Waits for background work (a drawing's view update) to finish, so a headless run
-    /// gives the same result every time.
+    /// Waits for background work (a drawing's view update, an interference check, component
+    /// files being read again) to finish, so a headless run gives the same result every time.
     pub fn finish_background_work(&mut self) {
         if let Some(s) = &mut self.drw {
             s.finish_update();
@@ -523,6 +523,7 @@ impl AnvilApp {
         if let Some(t) = self.asm.as_mut().and_then(|s| s.interference.as_mut()) {
             t.finish();
         }
+        self.finish_reload();
     }
 
     pub(super) fn in_drawing(&self) -> bool {

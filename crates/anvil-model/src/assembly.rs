@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub const ASSEMBLY_FORMAT: &str = "anvil-assembly";
 /// The newest assembly format version this build writes and reads. Version 2 added
@@ -209,6 +210,41 @@ pub struct Parts {
     loading: Vec<(PathBuf, String)>,
     /// Subassembly files refused because they contain themselves, with why.
     cycles: HashMap<PathBuf, String>,
+    /// How each file read from disk looked when it was read, by its path relative to
+    /// `base`, so [`Parts::changed`] can tell which have been saved since.
+    stamps: HashMap<String, FileStamp>,
+}
+
+/// A file's modification time and length, or `None` when there is no file there.
+pub type FileStamp = Option<(SystemTime, u64)>;
+
+/// How `file` looks now, to compare with a [`FileStamp`] taken earlier. The length is
+/// kept too, because some file systems record modification times only to the second.
+pub fn file_stamp(file: &Path) -> FileStamp {
+    let m = std::fs::metadata(file).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Reads the part file `file` (known to the assembly as `path`) and rebuilds it in
+/// `configuration`. It needs no [`Parts`], so it can run on another thread.
+pub fn load_part_file(file: &Path, path: &str, configuration: Option<&str>) -> Result<LoadedPart, String> {
+    if !file.exists() {
+        return Err(missing_message(path, file));
+    }
+    let mut doc = Document::load(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    if let Some(name) = configuration {
+        let id = doc
+            .configuration_by_name(name)
+            .map(|c| c.id)
+            .ok_or_else(|| format!("{path} has no configuration named \"{name}\""))?;
+        doc.activate_configuration(id).map_err(|e| format!("{path}: {e}"))?;
+    }
+    let state = doc.rebuild();
+    Ok(LoadedPart { doc, state })
+}
+
+fn missing_message(path: &str, file: &Path) -> String {
+    format!("{} is missing: there is no file at {}", file_name(path), file.display())
 }
 
 /// Subassemblies nest at most this deep; deeper is reported as an error rather than
@@ -311,7 +347,10 @@ impl Parts {
         }
         let key = (path.to_string(), configuration.map(str::to_string));
         if !self.parts.contains_key(&key) {
-            let loaded = self.load(path, configuration);
+            let file = self.resolve(path);
+            // Taken before reading, so a save during the read is seen as a change later.
+            self.stamps.insert(path.to_string(), file_stamp(&file));
+            let loaded = load_part_file(&file, path, configuration);
             self.parts.insert(key.clone(), loaded);
         }
         match self.parts.get(&key) {
@@ -322,25 +361,59 @@ impl Parts {
     }
 
     fn missing(&self, path: &str, file: &Path) -> Option<String> {
-        (!file.exists())
-            .then(|| format!("{} is missing: there is no file at {}", file_name(path), file.display()))
+        (!file.exists()).then(|| missing_message(path, file))
     }
 
-    fn load(&self, path: &str, configuration: Option<&str>) -> Result<LoadedPart, String> {
-        let file = self.resolve(path);
-        if let Some(e) = self.missing(path, &file) {
-            return Err(e);
+    /// The files read from disk that have been saved, replaced, removed or put back since
+    /// they were read, by their paths relative to `base`, sorted. Parts added with
+    /// [`Parts::insert`] are not on disk and are never reported.
+    pub fn changed(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .stamps
+            .iter()
+            .filter(|(path, stamp)| file_stamp(&self.resolve(path)) != **stamp)
+            .map(|(path, _)| path.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The configurations the part file at `path` is loaded in (`None` for its active
+    /// one), sorted.
+    pub fn configurations_of(&self, path: &str) -> Vec<Option<String>> {
+        let mut out: Vec<Option<String>> =
+            self.parts.keys().filter(|(p, _)| p == path).map(|(_, c)| c.clone()).collect();
+        out.sort();
+        out
+    }
+
+    /// Takes in a part file read again (as by [`load_part_file`], perhaps on another
+    /// thread) in each configuration it is used in, with how the file looked just before
+    /// it was read. Every subassembly is read again too, since any of them may hold it.
+    pub fn replace_part(
+        &mut self,
+        path: &str,
+        loaded: Vec<(Option<String>, Result<LoadedPart, String>)>,
+        stamp: FileStamp,
+    ) {
+        self.parts.retain(|(p, _), _| p != path);
+        for (configuration, part) in loaded {
+            self.parts.insert((path.to_string(), configuration), part);
         }
-        let mut doc = Document::load(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        if let Some(name) = configuration {
-            let id = doc
-                .configuration_by_name(name)
-                .map(|c| c.id)
-                .ok_or_else(|| format!("{path} has no configuration named \"{name}\""))?;
-            doc.activate_configuration(id).map_err(|e| format!("{path}: {e}"))?;
+        self.stamps.insert(path.to_string(), stamp);
+        self.reload_assemblies();
+    }
+
+    /// Forgets the files in `paths`, so that each is read again from disk when it is next
+    /// asked for. Every subassembly is read again too.
+    pub fn forget(&mut self, paths: &[String]) {
+        for path in paths {
+            self.parts.retain(|(p, _), _| p != path);
+            self.stamps.remove(path);
         }
-        let state = doc.rebuild();
-        Ok(LoadedPart { doc, state })
+        if !paths.is_empty() {
+            self.reload_assemblies();
+        }
     }
 
     /// The subassembly at `path` (relative to `base`), loaded and solved.
@@ -348,6 +421,7 @@ impl Parts {
         if let Some(r) = self.assemblies.get(path) {
             return r.clone();
         }
+        self.stamps.insert(path.to_string(), file_stamp(&self.resolve(path)));
         let loaded = self.load_assembly(path).map(Arc::new);
         self.assemblies.insert(path.to_string(), loaded.clone());
         loaded
@@ -517,6 +591,13 @@ pub struct BomRow {
     pub configuration: Option<String>,
     /// Instances: in the whole assembly for parts-only rows, in the parent otherwise.
     pub quantity: usize,
+    /// Every component the row stands for in the whole assembly, by its path of
+    /// component ids from the top level, in the assembly's order. An indented child row
+    /// counts its instances in one parent, but lists them in every parent.
+    pub instances: Vec<Vec<u32>>,
+    /// Why the file could not be read, when it could not. The part number then falls
+    /// back to the file name and the description is empty.
+    pub error: Option<String>,
 }
 
 /// The outcome of solving an assembly's mates.
@@ -1159,33 +1240,40 @@ impl Assembly {
     }
 
     /// The bill of materials in one of its views (see "Bills of materials" in the spec).
+    /// A component whose file cannot be read keeps its row, with the reason in
+    /// [`BomRow::error`], so the list never quietly comes up short.
     pub fn bom(&self, parts: &mut Parts, view: BomView) -> Vec<BomRow> {
+        let top = [Vec::new()];
         match view {
-            BomView::TopLevel => self.bom_level(parts, 0, "", false),
-            BomView::Indented => self.bom_level(parts, 0, "", true),
+            BomView::TopLevel => self.bom_level(parts, 0, "", &top, false),
+            BomView::Indented => self.bom_level(parts, 0, "", &top, true),
             BomView::PartsOnly => {
-                let (placed, _) = self.placed_parts(parts);
+                let mut leaves = Vec::new();
+                self.leaves(parts, &[], &mut leaves);
                 let mut rows: Vec<BomRow> = Vec::new();
-                for p in &placed {
+                for leaf in leaves {
                     if let Some(row) =
-                        rows.iter_mut().find(|r| r.path == p.file && r.configuration == p.configuration)
+                        rows.iter_mut().find(|r| r.path == leaf.file && r.configuration == leaf.configuration)
                     {
                         row.quantity += 1;
+                        row.instances.push(leaf.path);
                         continue;
                     }
-                    let (part_number, description) =
-                        file_properties(parts, &p.file, p.configuration.as_deref());
+                    let (part_number, description, error) =
+                        file_properties(parts, &leaf.file, leaf.configuration.as_deref());
                     let item = rows.len() + 1;
                     rows.push(BomRow {
                         item,
                         number: item.to_string(),
                         level: 0,
-                        assembly: false,
+                        assembly: leaf.assembly,
                         part_number,
                         description,
-                        path: p.file.clone(),
-                        configuration: p.configuration.clone(),
+                        path: leaf.file,
+                        configuration: leaf.configuration,
                         quantity: 1,
+                        instances: vec![leaf.path],
+                        error,
                     });
                 }
                 rows
@@ -1193,18 +1281,55 @@ impl Assembly {
         }
     }
 
+    /// The part components at every depth, depth first in the assembly's order. A
+    /// subassembly that cannot be read stands in for the parts inside it, since they
+    /// cannot be listed.
+    fn leaves(&self, parts: &mut Parts, prefix: &[u32], out: &mut Vec<Leaf>) {
+        for c in &self.components {
+            let mut path = prefix.to_vec();
+            path.push(c.id);
+            if c.is_assembly() && path.len() <= MAX_DEPTH {
+                if let Ok(sub) = parts.assembly(&c.path) {
+                    sub.asm.leaves(parts, &path, out);
+                    continue;
+                }
+            }
+            out.push(Leaf {
+                path,
+                file: c.path.clone(),
+                configuration: c.configuration.clone(),
+                assembly: c.is_assembly(),
+            });
+        }
+    }
+
     /// One level of the BOM: a row per file and configuration among this assembly's own
-    /// components, and with `indent`, each subassembly's rows below it.
-    fn bom_level(&self, parts: &mut Parts, level: usize, prefix: &str, indent: bool) -> Vec<BomRow> {
+    /// components, and with `indent`, each subassembly's rows below it. `parents` are the
+    /// paths of every instance of this assembly in the top one (one empty path at the top).
+    fn bom_level(
+        &self,
+        parts: &mut Parts,
+        level: usize,
+        prefix: &str,
+        parents: &[Vec<u32>],
+        indent: bool,
+    ) -> Vec<BomRow> {
         let mut rows: Vec<BomRow> = Vec::new();
         for c in &self.components {
+            let instances = parents.iter().map(|p| {
+                let mut path = p.clone();
+                path.push(c.id);
+                path
+            });
             if let Some(row) =
                 rows.iter_mut().find(|r| r.path == c.path && r.configuration == c.configuration)
             {
                 row.quantity += 1;
+                row.instances.extend(instances);
                 continue;
             }
-            let (part_number, description) = file_properties(parts, &c.path, c.configuration.as_deref());
+            let (part_number, description, error) =
+                file_properties(parts, &c.path, c.configuration.as_deref());
             let item = rows.len() + 1;
             rows.push(BomRow {
                 item,
@@ -1216,6 +1341,8 @@ impl Assembly {
                 path: c.path.clone(),
                 configuration: c.configuration.clone(),
                 quantity: 1,
+                instances: instances.collect(),
+                error,
             });
         }
         if !indent {
@@ -1225,7 +1352,7 @@ impl Assembly {
         for row in rows {
             let children = match row.assembly && level < MAX_DEPTH {
                 true => match parts.assembly(&row.path) {
-                    Ok(sub) => sub.asm.bom_level(parts, level + 1, &row.number, true),
+                    Ok(sub) => sub.asm.bom_level(parts, level + 1, &row.number, &row.instances, true),
                     Err(_) => Vec::new(),
                 },
                 false => Vec::new(),
@@ -1237,18 +1364,36 @@ impl Assembly {
     }
 }
 
-/// A file's part number (its `PartNo`, or its name) and description, for the BOM.
-fn file_properties(parts: &mut Parts, path: &str, configuration: Option<&str>) -> (String, String) {
-    let props: Vec<CustomProperty> = if is_assembly_path(path) {
-        parts.assembly(path).map(|a| a.asm.custom_properties.clone()).unwrap_or_default()
+/// A part component found at any depth, for the parts-only BOM.
+struct Leaf {
+    path: Vec<u32>,
+    file: String,
+    configuration: Option<String>,
+    /// A subassembly that could not be read, standing in for its parts.
+    assembly: bool,
+}
+
+/// A file's part number (its `PartNo`, or its name), its description and, when the file
+/// cannot be read, why, for the BOM.
+fn file_properties(
+    parts: &mut Parts,
+    path: &str,
+    configuration: Option<&str>,
+) -> (String, String, Option<String>) {
+    let read: Result<Vec<CustomProperty>, String> = if is_assembly_path(path) {
+        parts.assembly(path).map(|a| a.asm.custom_properties.clone())
     } else {
-        parts.get(path, configuration).map(|p| p.doc.custom_properties.clone()).unwrap_or_default()
+        parts.get(path, configuration).map(|p| p.doc.custom_properties.clone())
+    };
+    let (props, error) = match read {
+        Ok(props) => (props, None),
+        Err(e) => (Vec::new(), Some(e)),
     };
     let prop =
         |name: &str| props.iter().find(|q| q.name == name).map(|q| q.value.clone()).unwrap_or_default();
     let number =
         Some(prop("PartNo")).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| stem(path).to_string());
-    (number, prop("Description"))
+    (number, prop("Description"), error)
 }
 
 #[cfg(test)]
@@ -1623,17 +1768,17 @@ mod tests {
         parts.insert("sub/pin.anvprt", None, pin);
         parts.insert("sub/link.anvprt", None, block(20.0, 10.0, 5.0));
         let mut sub = Assembly::new();
-        sub.add_component("link.anvprt", None, Frame::WORLD);
-        sub.add_component("link.anvprt", None, Frame::WORLD);
-        sub.add_component("pin.anvprt", None, Frame::WORLD);
+        let l1 = sub.add_component("link.anvprt", None, Frame::WORLD);
+        let l2 = sub.add_component("link.anvprt", None, Frame::WORLD);
+        let pin = sub.add_component("pin.anvprt", None, Frame::WORLD);
         if let Some(p) = sub.custom_properties.iter_mut().find(|p| p.name == "Description") {
             p.value = "Linkage".into();
         }
         parts.insert_assembly("sub/linkage.anvasm", sub);
         let mut asm = Assembly::new();
-        asm.add_component("base.anvprt", None, Frame::WORLD);
-        asm.add_component("sub/linkage.anvasm", None, Frame::WORLD);
-        asm.add_component("sub/linkage.anvasm", None, Frame::WORLD);
+        let base = asm.add_component("base.anvprt", None, Frame::WORLD);
+        let s1 = asm.add_component("sub/linkage.anvasm", None, Frame::WORLD);
+        let s2 = asm.add_component("sub/linkage.anvasm", None, Frame::WORLD);
         type Row<'a> = (&'a str, usize, bool, &'a str, &'a str, usize);
         let rows = |v: BomView, parts: &mut Parts| -> Vec<(String, usize, bool, String, String, usize)> {
             asm.bom(parts, v)
@@ -1668,6 +1813,30 @@ mod tests {
         );
         let paths: Vec<String> = asm.bom(&mut parts, BomView::Indented).into_iter().map(|r| r.path).collect();
         assert_eq!(paths, ["base.anvprt", "sub/linkage.anvasm", "sub/link.anvprt", "sub/pin.anvprt"]);
+        // Each row knows the components it stands for, at every depth, so the app can
+        // show them; an indented child row lists its instances in both linkages.
+        let instances = |v: BomView, parts: &mut Parts| -> Vec<Vec<Vec<u32>>> {
+            asm.bom(parts, v).into_iter().map(|r| r.instances).collect()
+        };
+        assert_eq!(instances(BomView::TopLevel, &mut parts), [vec![vec![base]], vec![vec![s1], vec![s2]]]);
+        assert_eq!(
+            instances(BomView::Indented, &mut parts),
+            [
+                vec![vec![base]],
+                vec![vec![s1], vec![s2]],
+                vec![vec![s1, l1], vec![s2, l1], vec![s1, l2], vec![s2, l2]],
+                vec![vec![s1, pin], vec![s2, pin]],
+            ]
+        );
+        assert_eq!(
+            instances(BomView::PartsOnly, &mut parts),
+            [
+                vec![vec![base]],
+                vec![vec![s1, l1], vec![s1, l2], vec![s2, l1], vec![s2, l2]],
+                vec![vec![s1, pin], vec![s2, pin]],
+            ]
+        );
+        assert!(asm.bom(&mut parts, BomView::Indented).iter().all(|r| r.error.is_none()));
         for v in BomView::ALL {
             assert_eq!(BomView::from_key(v.key()), Some(v));
         }
@@ -1764,6 +1933,107 @@ mod tests {
         let bodies = asm.bodies(&mut parts);
         assert!(bodies.iter().any(|(id, b)| *id == kit && b.as_ref().is_ok_and(|s| !s.is_empty())));
         assert!(bodies.iter().any(|(id, b)| *id == lost && b.is_err()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A BOM keeps a row for a file it cannot read, saying why, and the parts notice
+    /// which of their files were saved, put back or removed since they were read.
+    #[test]
+    fn missing_files_keep_bom_rows_and_saved_files_are_noticed() {
+        let dir = temp_dir("watch");
+        block(10.0, 10.0, 10.0).save(&dir.join("sub/cube.anvprt")).expect("save part");
+        block(40.0, 30.0, 10.0).save(&dir.join("base.anvprt")).expect("save part");
+        let mut sub = Assembly::new();
+        sub.add_component("cube.anvprt", None, Frame::WORLD);
+        sub.add_component("gone.anvprt", None, Frame::WORLD);
+        sub.save(&dir.join("sub/kit.anvasm")).expect("save sub");
+        let mut top = Assembly::new();
+        top.add_component("base.anvprt", None, Frame::WORLD);
+        top.add_component("sub/kit.anvasm", None, Frame::WORLD);
+        top.add_component("nowhere.anvasm", None, Frame::WORLD);
+        let file = dir.join("top.anvasm");
+        top.save(&file).expect("save top");
+        let mut asm = Assembly::load(&file).expect("opens");
+        let mut parts = Parts::for_file(&file);
+        asm.solve(&mut parts);
+
+        type Row = (String, String, bool, Option<String>);
+        let rows = |v: BomView, parts: &mut Parts| -> Vec<Row> {
+            asm.bom(parts, v)
+                .into_iter()
+                .map(|r| {
+                    // Only the start: the rest names the folder, which differs per run.
+                    let why = r.error.map(|e| e.split(':').next().unwrap_or("").to_string());
+                    (r.number, r.part_number, r.assembly, why)
+                })
+                .collect()
+        };
+        let row = |n: &str, p: &str, a: bool, e: Option<&str>| -> Row {
+            (n.into(), p.into(), a, e.map(str::to_string))
+        };
+        assert_eq!(
+            rows(BomView::Indented, &mut parts),
+            [
+                row("1", "base", false, None),
+                row("2", "kit", true, None),
+                row("2.1", "cube", false, None),
+                row("2.2", "gone", false, Some("gone.anvprt is missing")),
+                row("3", "nowhere", true, Some("nowhere.anvasm is missing")),
+            ]
+        );
+        // Parts only: the part that is not there still counts, and so does the
+        // subassembly that is not there, since its parts cannot be listed.
+        assert_eq!(
+            rows(BomView::PartsOnly, &mut parts),
+            [
+                row("1", "base", false, None),
+                row("2", "cube", false, None),
+                row("3", "gone", false, Some("gone.anvprt is missing")),
+                row("4", "nowhere", true, Some("nowhere.anvasm is missing")),
+            ]
+        );
+        assert!(parts.changed().is_empty(), "{:?}", parts.changed());
+
+        // A part saved with a new part number is noticed; read again, the BOM shows it.
+        let mut cube = block(10.0, 10.0, 10.0);
+        if let Some(p) = cube.custom_properties.iter_mut().find(|p| p.name == "PartNo") {
+            p.value = "CB-10".into();
+        }
+        cube.save(&dir.join("sub/cube.anvprt")).expect("save part");
+        assert_eq!(parts.changed(), ["sub/cube.anvprt"]);
+        let path = "sub/cube.anvprt";
+        let configurations = parts.configurations_of(path);
+        assert_eq!(configurations, [None]);
+        let on_disk = parts.resolve(path);
+        let stamp = file_stamp(&on_disk);
+        let loaded = configurations
+            .into_iter()
+            .map(|c| {
+                let part = load_part_file(&on_disk, path, c.as_deref());
+                (c, part)
+            })
+            .collect();
+        parts.replace_part(path, loaded, stamp);
+        assert!(parts.changed().is_empty(), "{:?}", parts.changed());
+        assert_eq!(rows(BomView::Indented, &mut parts)[2], row("2.1", "CB-10", false, None));
+
+        // A missing part put back is noticed too, and its row loses its error.
+        block(5.0, 5.0, 5.0).save(&dir.join("sub/gone.anvprt")).expect("save part");
+        let changed = parts.changed();
+        assert_eq!(changed, ["sub/gone.anvprt"]);
+        parts.forget(&changed);
+        assert_eq!(rows(BomView::Indented, &mut parts)[3], row("2.2", "gone", false, None));
+        let (_, errors) = asm.placed_parts(&mut parts);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+
+        // And so is one taken away.
+        std::fs::remove_file(dir.join("base.anvprt")).expect("remove");
+        assert_eq!(parts.changed(), ["base.anvprt"]);
+        // Parts added in memory are not files, so they never change.
+        let mut memory = Parts::new(&dir);
+        memory.insert("base.anvprt", None, block(1.0, 1.0, 1.0));
+        assert!(memory.get("base.anvprt", None).is_ok());
+        assert!(memory.changed().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

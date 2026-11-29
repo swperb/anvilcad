@@ -224,7 +224,7 @@ impl AnvilApp {
             "Interference" => self.open_interference(),
             "Bill of Materials" => {
                 if let Some(s) = &mut self.asm {
-                    s.bom = true;
+                    s.show_bom(true);
                 }
             }
             "Open" => self.request(PendingAction::Open),

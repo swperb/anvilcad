@@ -11,8 +11,8 @@ use crate::file_error::{FileFailure, FileOp, Kind};
 use crate::theme::{self, Icon, Palette, RowLook};
 use anvil_kernel::{EdgeRef, FaceId, Frame, Mesh, ModelEdge, Solid, Vec3};
 use anvil_model::assembly::{
-    file_solid, is_assembly_path, Assembly, AssemblyStatus, BomView, LoadError, MateEntity, MateRef, Parts,
-    ASSEMBLY_EXT,
+    file_solid, is_assembly_path, Assembly, AssemblyStatus, BomRow, BomView, LoadError, MateEntity, MateRef,
+    Parts, ASSEMBLY_EXT,
 };
 use anvil_model::mates::{Alignment, Definition, MateKind, MateState};
 use anvil_model::{BuildState, PlaneRef, PART_EXT};
@@ -32,6 +32,9 @@ pub(super) enum AsmSelection {
     None,
     Component(u32),
     Mate(u32),
+    /// A row of the bill of materials, by its place in `AsmSession::bom_rows`: every
+    /// component it counts is highlighted.
+    BomRow(usize),
 }
 
 /// The Mate panel: a new mate being set up, or an existing one being edited.
@@ -165,6 +168,13 @@ pub(super) struct AsmSession {
     pub mate: Option<MateTool>,
     pub bom: bool,
     pub bom_view: BomView,
+    /// The bill of materials in `bom_view`, worked out again on every solve while its
+    /// window is open, so it follows the assembly and the files of its components.
+    pub bom_rows: Vec<BomRow>,
+    /// Component files being read again after they changed on disk.
+    pub(super) reload: Option<super::component_files::ReloadJob>,
+    /// When the component files were last checked for changes (egui time, seconds).
+    pub(super) files_checked: f64,
     /// The Interference panel, while it is open.
     pub interference: Option<InterferenceTool>,
     /// Its options, kept while it is closed.
@@ -197,6 +207,9 @@ impl AsmSession {
             mate: None,
             bom: false,
             bom_view: BomView::TopLevel,
+            bom_rows: Vec::new(),
+            reload: None,
+            files_checked: 0.0,
             interference: None,
             interference_opts: InterferenceOptions::default(),
         }
@@ -265,11 +278,45 @@ impl AsmSession {
         }
         self.body = Solid::new(polygons);
         self.mesh = self.body.tessellate();
+        self.update_bom();
+    }
+
+    /// Opens or closes the bill of materials window.
+    pub(super) fn show_bom(&mut self, open: bool) {
+        self.bom = open;
+        self.update_bom();
+    }
+
+    /// Works the bill of materials out again while its window is open. A selected row
+    /// stays selected while it is still the same row.
+    pub(super) fn update_bom(&mut self) {
+        let key = |r: &BomRow| (r.number.clone(), r.path.clone(), r.configuration.clone());
+        let was = match self.selection {
+            AsmSelection::BomRow(i) => self.bom_rows.get(i).map(key),
+            _ => None,
+        };
+        self.bom_rows = if self.bom { self.asm.bom(&mut self.parts, self.bom_view) } else { Vec::new() };
+        if let AsmSelection::BomRow(i) = self.selection {
+            if was.is_none() || self.bom_rows.get(i).map(key) != was {
+                self.selection = AsmSelection::None;
+            }
+        }
     }
 
     /// The load errors of the top-level component `id`: its own and those inside it.
     pub fn errors_of(&self, id: u32) -> Vec<&LoadError> {
         self.load_errors.iter().filter(|e| e.path.first() == Some(&id)).collect()
+    }
+
+    /// True when the assembly has no edit since the last undo step.
+    pub(super) fn is_committed(&self) -> bool {
+        self.asm == self.committed
+    }
+
+    /// Takes the assembly as it is now as the start of the next undo step, without making
+    /// one: for changes that are not the user's edits.
+    pub(super) fn recommit(&mut self) {
+        self.committed = self.asm.clone();
     }
 
     fn commit(&mut self) {
@@ -327,6 +374,10 @@ impl AsmSession {
                     };
                     synthetic(&|c, f| on(&m.a, c, f) || on(&m.b, c, f))
                 }
+                None => vec![],
+            },
+            AsmSelection::BomRow(i) => match self.bom_rows.get(i) {
+                Some(r) => synthetic(&|c, _| r.instances.iter().any(|p| c.starts_with(p))),
                 None => vec![],
             },
             AsmSelection::None => vec![],
@@ -433,6 +484,7 @@ pub(super) fn bom_json(view: BomView, rows: &[anvil_model::assembly::BomRow]) ->
                 "path": r.path,
                 "configuration": r.configuration,
                 "quantity": r.quantity,
+                "error": r.error,
             })
         })
         .collect();
@@ -848,7 +900,8 @@ impl AnvilApp {
                 s.asm.delete_component(id);
             }
             AsmSelection::Mate(id) => s.asm.delete_mate(id),
-            AsmSelection::None => return,
+            // A BOM row stands for files, not one component: nothing to delete.
+            AsmSelection::BomRow(_) | AsmSelection::None => return,
         }
         s.selection = AsmSelection::None;
         s.commit();
@@ -993,10 +1046,12 @@ impl AnvilApp {
                     self.open_interference();
                 }
             }
-            if theme::command_button(ui, Icon::Properties, "Bill of Materials", None).clicked() {
+            let open = self.asm.as_ref().is_some_and(|s| s.bom);
+            if theme::command_button(ui, Icon::Properties, "Bill of Materials", Some(open)).clicked() {
                 if let Some(s) = &mut self.asm {
-                    s.bom = !s.bom;
+                    s.show_bom(!open);
                 }
+                self.scene_dirty = true;
             }
             if theme::command_button(ui, Icon::Rebuild, "Rebuild", None).clicked() {
                 // Subassembly files are read again, so changes saved to them show.
@@ -1264,59 +1319,6 @@ impl AnvilApp {
         }
     }
 
-    pub(super) fn bom_window(&mut self, ctx: &egui::Context) {
-        let Some(s) = &mut self.asm else { return };
-        if !s.bom {
-            return;
-        }
-        let rows = s.asm.bom(&mut s.parts, s.bom_view);
-        let mut open = true;
-        let mut view = s.bom_view;
-        egui::Window::new("Bill of Materials").open(&mut open).resizable(true).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for v in BomView::ALL {
-                    ui.selectable_value(&mut view, v, v.label());
-                }
-            });
-            ui.add_space(4.0);
-            egui::Grid::new("bom").num_columns(5).striped(true).show(ui, |ui| {
-                for h in ["Item", "Part number", "Description", "Configuration", "Qty"] {
-                    ui.strong(h);
-                }
-                ui.end_row();
-                for r in &rows {
-                    ui.label(&r.number);
-                    ui.horizontal(|ui| {
-                        // One level lines up under the subassembly's name, past its icon.
-                        ui.add_space((14.0 + ui.spacing().item_spacing.x) * r.level as f32);
-                        if r.assembly {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                            let pal = Palette::of(ui);
-                            theme::paint_icon(ui.painter(), rect, Icon::Assembly, pal.text, pal.accent);
-                        }
-                        ui.label(&r.part_number);
-                    });
-                    ui.label(&r.description);
-                    // Assemblies have no configurations yet.
-                    ui.label(if r.assembly { "" } else { r.configuration.as_deref().unwrap_or("Default") });
-                    ui.label(r.quantity.to_string());
-                    ui.end_row();
-                }
-            });
-            let note = match view {
-                BomView::TopLevel => "Parts and subassemblies of this assembly; not what is inside them.",
-                BomView::PartsOnly => "Every part at every depth, counted in the whole assembly.",
-                BomView::Indented => "Subassemblies with their parts below them, counted per subassembly.",
-            };
-            ui.add_space(4.0);
-            ui.label(RichText::new(note).size(11.5).weak());
-        });
-        s.bom_view = view;
-        if !open {
-            s.bom = false;
-        }
-    }
-
     /// The assembly part of the harness snapshot.
     pub(super) fn assembly_snapshot(&self) -> Option<serde_json::Value> {
         use serde_json::json;
@@ -1380,6 +1382,11 @@ impl AnvilApp {
             "mates": mates,
             "load_errors": errors,
             "bom": s.bom.then(|| s.bom_view.key()),
+            "bom_rows": s.bom.then(|| bom_json(s.bom_view, &s.bom_rows)["rows"].clone()),
+            "bom_selected": match s.selection {
+                AsmSelection::BomRow(i) => s.bom_rows.get(i).map(|r| r.number.clone()),
+                _ => None,
+            },
             "interference": self.interference_snapshot(),
             "mate_panel": s.mate.as_ref().map(|t| json!({
                 "type": MATE_TYPES.get(t.kind),
@@ -1551,6 +1558,105 @@ mod tests {
         let (title, text) = app.message.clone().expect("a report");
         assert_eq!(title, "Some components could not be loaded");
         assert!(text.contains("kit<1>/cube<1>: cube.anvprt is missing"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bill of materials follows the files of its components: a part saved from
+    /// outside this window shows its new part number at once, a file taken away keeps its
+    /// row with the reason, and clicking a row highlights every instance it counts.
+    #[test]
+    fn the_bom_follows_component_files_and_shows_its_rows_in_the_view() {
+        let (ctx, mut app, dir) = harness();
+        app.new_assembly();
+        let base = app.insert_part_at(&dir.join("base.anvprt"), None).expect("base goes in");
+        let a = app.insert_part_at(&dir.join("cube.anvprt"), Some(v3(0.0, 0.0, 30.0))).expect("cube goes in");
+        let b =
+            app.insert_part_at(&dir.join("cube.anvprt"), Some(v3(20.0, 0.0, 30.0))).expect("cube goes in");
+        if let Some(s) = &mut app.asm {
+            s.show_bom(true);
+        }
+        step(&ctx, &mut app);
+        let rows = |app: &AnvilApp| -> Vec<(String, String, usize, bool)> {
+            let s = app.asm.as_ref().expect("assembly");
+            s.bom_rows
+                .iter()
+                .map(|r| (r.number.clone(), r.part_number.clone(), r.quantity, r.error.is_some()))
+                .collect()
+        };
+        let row = |n: &str, p: &str, q: usize, e: bool| (n.to_string(), p.to_string(), q, e);
+        assert_eq!(rows(&app), [row("1", "base", 1, false), row("2", "cube", 2, false)]);
+        let undo_steps = app.asm.as_ref().map(|s| s.undo.len());
+        // Nothing has changed on disk yet.
+        assert!(!app.check_component_files());
+
+        // Clicking the cube row highlights both cubes and nothing else.
+        app.select_bom_row(1);
+        assert_eq!(app.status, "cube: 2 instances highlighted");
+        let lit = |app: &AnvilApp| -> Vec<u32> {
+            let s = app.asm.as_ref().expect("assembly");
+            let mut ids: Vec<u32> = s
+                .highlighted()
+                .into_iter()
+                .filter_map(|f| s.face(f))
+                .filter_map(|(p, _)| p.first().copied())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        assert_eq!(lit(&app), [a, b]);
+        assert_eq!(app.assembly_snapshot().expect("snapshot")["bom_selected"], "2");
+
+        // The cube is saved with a part number, as another window or a script would.
+        let mut cube = block(10.0, 10.0, 10.0);
+        if let Some(p) = cube.custom_properties.iter_mut().find(|p| p.name == "PartNo") {
+            p.value = "CB-10".into();
+        }
+        cube.save(&dir.join("cube.anvprt")).expect("save");
+        assert!(app.check_component_files());
+        app.finish_reload();
+        step(&ctx, &mut app);
+        assert_eq!(rows(&app), [row("1", "base", 1, false), row("2", "CB-10", 2, false)]);
+        assert_eq!(app.status, "cube.anvprt changed on disk; the assembly is up to date");
+        // The same row is still selected, and nothing was added to undo.
+        assert_eq!(lit(&app), [a, b]);
+        assert_eq!(app.asm.as_ref().map(|s| s.undo.len()), undo_steps);
+
+        // A file taken away keeps its row, marked, and the rest stays.
+        std::fs::remove_file(dir.join("base.anvprt")).expect("remove");
+        assert!(app.check_component_files());
+        app.finish_reload();
+        step(&ctx, &mut app);
+        assert_eq!(rows(&app), [row("1", "base", 1, true), row("2", "CB-10", 2, false)]);
+        assert!(app.status.ends_with("but 1 component(s) could not be loaded"), "{}", app.status);
+        let snap = app.assembly_snapshot().expect("snapshot");
+        assert!(
+            snap["bom_rows"][0]["error"].as_str().is_some_and(|e| e.starts_with("base.anvprt is missing")),
+            "{snap}"
+        );
+        app.select_bom_row(0);
+        assert_eq!(app.status, "base: 1 instance highlighted; its file cannot be read, so it is not drawn");
+
+        // Put back, it is drawn and listed again.
+        block(40.0, 30.0, 10.0).save(&dir.join("base.anvprt")).expect("save");
+        assert!(app.check_component_files());
+        app.finish_reload();
+        step(&ctx, &mut app);
+        assert_eq!(rows(&app), [row("1", "base", 1, false), row("2", "CB-10", 2, false)]);
+        assert_eq!(lit(&app), [base]);
+        assert!(app.asm.as_ref().is_some_and(|s| s.load_errors.is_empty()));
+
+        // Another view of the same assembly, and closing the window clears a row selection.
+        if let Some(s) = &mut app.asm {
+            s.bom_view = BomView::PartsOnly;
+            s.update_bom();
+        }
+        assert_eq!(rows(&app), [row("1", "base", 1, false), row("2", "CB-10", 2, false)]);
+        if let Some(s) = &mut app.asm {
+            s.show_bom(false);
+            assert_eq!(s.selection, AsmSelection::None);
+            assert!(s.bom_rows.is_empty());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
