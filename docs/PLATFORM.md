@@ -17,7 +17,7 @@ flowchart LR
         CAD["Parts and assemblies<br/>feature trees, configurations,<br/>custom properties"]
         CAM["CAM<br/>setups, tool paths,<br/>verified G-code"]
     end
-    subgraph Server["Anvil server (self-hosted or managed)"]
+    subgraph Server["HAMR server (self-hosted or managed)"]
         PDM["PDM vault<br/>versions, revisions,<br/>check-in and out, where-used"]
         PLM["PLM<br/>item master, EBOM,<br/>change requests and orders,<br/>approvals"]
         MFG["Manufacturing<br/>MBOM, routings,<br/>released programs,<br/>setup sheets, inspection plans"]
@@ -49,7 +49,7 @@ Three deployments, one code base, all open source:
 | | Who it is for | What it is |
 |---|---|---|
 | **Local** | One engineer, or anyone offline | AnvilCAD alone. A vault in a folder on your disk: history, revisions and where-used, with no server and no account. This is what works today, extended. |
-| **Self-hosted** | Teams and firms that keep data on their own machines | The Anvil server on their own hardware or cloud: one container or binary, SQLite for a small team, PostgreSQL for a large one, sign-in through their own identity provider (OIDC or SAML). |
+| **Self-hosted** | Teams and firms that keep data on their own machines | The HAMR server on their own hardware or cloud: one container or binary, SQLite for a small team, PostgreSQL for a large one, sign-in through their own identity provider (OIDC or SAML). |
 | **Managed** | Teams that would rather not run a server | The same server, run for them. Their data stays exportable in open formats, and they can move to self-hosting at any time with one export and import. |
 
 Rules that hold in every deployment:
@@ -129,7 +129,7 @@ nothing in a later phase is needed to use an earlier one.
 |---|---|---|
 | **0. Today** | Versioned JSON part files, `anvil-props` (properties without SOLIDWORKS, a company-wide `properties.csv`), `anvil-bulk` (migrating whole archives) | Exists |
 | **1. Local vault** | History, revisions, where-used and check-in inside AnvilCAD, stored in a folder; no server | One engineer can revise a part and an assembly, see where a part is used, and roll back, offline |
-| **2. Team server** | The self-hosted Anvil server: shared vault, check-out locks, sync with the local vault, OIDC sign-in, audit log, OpenAPI, the web viewer | A team of five shares a project across three operating systems, with no lost edits and a full history |
+| **2. Team server** | The self-hosted HAMR server: shared vault, check-out locks, sync with the local vault, OIDC sign-in, audit log, OpenAPI, the web viewer | A team of five shares a project across three operating systems, with no lost edits and a full history |
 | **3. PLM** | Item master and part numbering schemes, engineering BOM from assemblies, lifecycle states, change requests and change orders with approvals, release | A change goes from request to approved, released revision, with the affected items and documents found automatically |
 | **4. Manufacturing hand-off** | Manufacturing BOM and routings, CAM programs released with their part revision, setup sheets and inspection plans; connectors to ERPNext and Odoo, and generic CSV and REST | A released revision creates or updates the item, BOM and routing in an existing ERP without retyping |
 | **5. ERP for shops that have none** | Inventory, purchasing, work orders, costing and quoting, and a shop-floor view (tablet-friendly work instructions, G-code download, results back) | A small machine shop runs quote to shipment on the platform |
@@ -147,7 +147,8 @@ payroll and tax stay out of scope; connect to the systems that do them.
 
 These are open and change the plan:
 
-1. **A name** for the server and web app (this document says "Anvil server").
+1. ~~**A name** for the server and web app.~~ Decided: **HAMR (Highly Autonomous
+   Manufacturing Reference)**.
 2. **Licence for the server.** MIT OR Apache-2.0 like the rest of the project is simplest
    and friendliest to firms. AGPL-3.0 would stop a third party from offering a closed
    hosted fork. Either way the desktop app and the kernels stay permissive.

@@ -12,6 +12,10 @@ self-hosted or managed server, and the order to build them in are described in
 never needs a server; the business systems are an open-source server and web app that
 AnvilCAD connects to through panels, so the whole stack feels like one app.
 
+That server and web app is **HAMR: Highly Autonomous Manufacturing Reference**. HAMR
+carries everything below CAD and CAM in this roadmap: the PDM vault, PLM, the ERP and
+shop-floor hand-off, and the local, self-hosted and managed ways of running them.
+
 ## CAD
 
 ### Priorities
@@ -162,7 +166,7 @@ layers, but it should not have to be redesigned for the list above. It should th
 
 ## PDM (product data management)
 
-Open formats and an open API, usable on one laptop or a team server.
+Part of HAMR. Open formats and an open API, usable on one laptop or a team server.
 
 1. A vault: versioned, content-addressed storage of parts, assemblies, drawings and their
    derived files, with check-in and check-out, revisions, where-used and references, and
