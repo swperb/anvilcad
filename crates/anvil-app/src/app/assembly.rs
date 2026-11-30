@@ -5,6 +5,7 @@
 //! part, at every depth, where the mates put it. Behaviour follows
 //! `docs/re/assemblies-and-mates.md`, including "Subassemblies".
 
+use super::component_drag::{ComponentDrag, DragMode};
 use super::interference::{InterferenceOptions, InterferenceTool};
 use super::AnvilApp;
 use crate::file_error::{FileFailure, FileOp, Kind};
@@ -153,9 +154,9 @@ pub(super) struct AsmSession {
     /// face renamed to a `COMPONENT_FACE` id.
     pub body: Solid,
     /// `body`, tessellated for the view.
-    mesh: Mesh,
+    pub(super) mesh: Mesh,
     /// What each renamed face is: its part's component path and its face in the part.
-    faces: Vec<(Vec<u32>, FaceId)>,
+    pub(super) faces: Vec<(Vec<u32>, FaceId)>,
     /// Model edges in assembly coordinates, named by the part's own faces.
     pub(super) edges: Vec<(Vec<u32>, ModelEdge)>,
     /// Components, at any depth, whose file could not be loaded, with why.
@@ -179,6 +180,8 @@ pub(super) struct AsmSession {
     pub interference: Option<InterferenceTool>,
     /// Its options, kept while it is closed.
     pub interference_opts: InterferenceOptions,
+    /// A component being dragged.
+    pub(super) drag: Option<ComponentDrag>,
 }
 
 impl AsmSession {
@@ -212,6 +215,7 @@ impl AsmSession {
             files_checked: 0.0,
             interference: None,
             interference_opts: InterferenceOptions::default(),
+            drag: None,
         }
     }
 
@@ -229,7 +233,12 @@ impl AsmSession {
 
     /// The part's component path and part face behind a face of the combined body.
     pub fn face(&self, f: FaceId) -> Option<(Vec<u32>, FaceId)> {
-        f.feature.checked_sub(COMPONENT_FACE).and_then(|k| self.faces.get(k as usize)).cloned()
+        self.face_index(f).and_then(|k| self.faces.get(k)).cloned()
+    }
+
+    /// The index into `faces` of a face of the combined body.
+    pub(super) fn face_index(&self, f: FaceId) -> Option<usize> {
+        f.feature.checked_sub(COMPONENT_FACE).map(|k| k as usize).filter(|&k| k < self.faces.len())
     }
 
     /// Solves the mates and rebuilds the combined body from every part at every depth.
@@ -613,6 +622,9 @@ impl AnvilApp {
     }
 
     pub(super) fn assembly_undo(&mut self, redo: bool) {
+        if self.dragging_component() {
+            return;
+        }
         let Some(s) = &mut self.asm else { return };
         let (from, to) = if redo { (&mut s.redo, &mut s.undo) } else { (&mut s.undo, &mut s.redo) };
         if let Some(a) = from.pop() {
@@ -932,6 +944,30 @@ impl AnvilApp {
             return;
         }
         let picking = self.asm.as_ref().is_some_and(|s| s.mate.is_some());
+        // Dragging a component: a left drag moves it, with Shift it turns.
+        self.component_drag_tick();
+        if self.dragging_component() {
+            if let Some(p) = resp.interact_pointer_pos().or(resp.hover_pos()) {
+                self.update_component_drag(p, rect);
+            }
+            if !resp.dragged_by(egui::PointerButton::Primary) {
+                self.release_component_drag();
+            }
+            resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            return;
+        }
+        if !picking && resp.drag_started_by(egui::PointerButton::Primary) {
+            let (press, shift) = resp.ctx.input(|i| (i.pointer.press_origin(), i.modifiers.shift));
+            let mode = if shift { DragMode::Turn } else { DragMode::Move };
+            if let Some(at) = press.filter(|p| rect.contains(*p)) {
+                if self.start_component_drag(&resp.ctx, at, rect, mode) {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        self.update_component_drag(p, rect);
+                    }
+                    return;
+                }
+            }
+        }
         let hit = resp.hover_pos().and_then(|p| {
             let (o, d) = self.camera.ray(p, rect);
             self.state.body.raycast(o, d)

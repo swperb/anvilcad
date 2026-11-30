@@ -70,6 +70,10 @@ impl AnvilApp {
     pub(super) fn component_files_tick(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let Some(s) = &mut self.asm else { return };
+        // Not while a component is dragged: the drag holds the assembly as it began.
+        if s.drag.is_some() {
+            return;
+        }
         if s.reload.is_some() {
             if !self.take_in_reloaded() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));

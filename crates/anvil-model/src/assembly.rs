@@ -19,7 +19,9 @@
 //! missing file leaves its component unloaded but the rest of the assembly whole.
 
 use crate::document::{CustomProperty, Document, FileError, PlaneRef, PropertyKind};
-use crate::mates::{self, Alignment, Definition, MateKind, MateState, Relation, Side, SolveReport};
+use crate::mates::{
+    self, Alignment, Definition, Drag, DragRefusal, MateKind, MateState, Relation, Side, SolveReport,
+};
 use crate::measure::{self, Pick, Shape};
 use crate::rebuild::BuildState;
 use anvil_kernel::{Aabb, EdgeRef, FaceId, Frame, Solid, Vec3};
@@ -696,6 +698,64 @@ impl AssemblyStatus {
     }
 }
 
+/// What a solve works on: every placement the solver moves, and the relations between
+/// them.
+struct SolveSetup {
+    /// The top-level components' placements, then those of the components of flexible
+    /// subassemblies.
+    placements: Vec<Frame>,
+    fixed: Vec<bool>,
+    relations: Vec<Relation>,
+    /// How many of `relations` come from inside flexible subassemblies (they are first).
+    inner_relations: usize,
+    /// For each of the assembly's own relations, its mate's index in `states`.
+    owners: Vec<usize>,
+    states: Vec<(u32, MateState)>,
+    /// For each placement after the top-level ones: the flexible subassembly's index and
+    /// its component's id.
+    flex: Vec<(usize, u32)>,
+}
+
+/// A component being dragged in an assembly (see [`Assembly::start_drag`]). It owns all it
+/// needs, so the solving can run on a worker thread.
+#[derive(Clone, Debug)]
+pub struct AssemblyDrag {
+    pub drag: Drag,
+    flex: Vec<(usize, u32)>,
+    top_level: usize,
+}
+
+impl AssemblyDrag {
+    /// The placement that carries the part at `path` (top-level id first) in `asm`: an
+    /// index into the drag's placements.
+    pub fn carrier(&self, asm: &Assembly, path: &[u32]) -> Option<usize> {
+        let top = asm.components.iter().position(|c| Some(&c.id) == path.first())?;
+        let inner = path.get(1).and_then(|child| self.flex.iter().position(|f| *f == (top, *child)));
+        Some(inner.map(|k| self.top_level + k).unwrap_or(top))
+    }
+
+    /// The dragged component's top-level id in `asm`, and its id inside a flexible
+    /// subassembly when it is one of that subassembly's components.
+    pub fn dragged(&self, asm: &Assembly) -> Option<(u32, Option<u32>)> {
+        let i = self.drag.component();
+        match i.checked_sub(self.top_level) {
+            None => Some((asm.components.get(i)?.id, None)),
+            Some(k) => {
+                let (top, child) = *self.flex.get(k)?;
+                Some((asm.components.get(top)?.id, Some(child)))
+            }
+        }
+    }
+
+    /// Puts `placements` from this drag into `asm`. The assembly must be the one the drag
+    /// started on, with the same components.
+    pub fn apply(&self, asm: &mut Assembly, placements: &[Frame]) {
+        if asm.components.len() == self.top_level && placements.len() == self.top_level + self.flex.len() {
+            asm.store(&self.flex, placements);
+        }
+    }
+}
+
 /// A part placed in an assembly, at any depth.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlacedPart {
@@ -1057,6 +1117,52 @@ impl Assembly {
     /// flexible subassemblies are solved here too, with their own mates, and where they
     /// end up is kept in [`Component::flex_placements`].
     pub fn solve(&mut self, parts: &mut Parts) -> AssemblyStatus {
+        let SolveSetup { mut placements, fixed, relations, inner_relations, owners, mut states, flex } =
+            self.setup(parts);
+        let SolveReport { mates: solved, components } = mates::solve(&mut placements, &fixed, &relations);
+        for (k, st) in solved.into_iter().skip(inner_relations).enumerate() {
+            if let Some(&o) = owners.get(k) {
+                states[o].1 = st;
+            }
+        }
+        self.store(&flex, &placements);
+        let mut components: Vec<(u32, Definition)> =
+            self.components.iter().map(|c| c.id).zip(components).collect();
+        // A component on a mate that could not be resolved is not known to be defined.
+        for (m, st) in self.mates.iter().zip(&states) {
+            if matches!(st.1, MateState::Invalid(_)) {
+                for cid in [m.a.component, m.b.component].into_iter().flatten() {
+                    if let Some(c) = components.iter_mut().find(|c| c.0 == cid) {
+                        if c.1 == Definition::FullyDefined {
+                            c.1 = Definition::UnderDefined(1);
+                        }
+                    }
+                }
+            }
+        }
+        AssemblyStatus { mates: states, components }
+    }
+
+    /// Starts dragging the component that holds the part at `path` (top-level id first):
+    /// the top-level component, or, inside a flexible subassembly, that subassembly's own
+    /// component on the way down. The assembly should be solved already. See "Dragging
+    /// components" in `docs/re/assemblies-and-mates.md`.
+    pub fn start_drag(&self, parts: &mut Parts, path: &[u32]) -> Result<AssemblyDrag, DragRefusal> {
+        let SolveSetup { placements, fixed, relations, flex, .. } = self.setup(parts);
+        let first = *path.first().ok_or(DragRefusal::Missing)?;
+        let top = self.components.iter().position(|c| c.id == first).ok_or(DragRefusal::Missing)?;
+        let n = self.components.len();
+        let index = path
+            .get(1)
+            .and_then(|child| flex.iter().position(|f| *f == (top, *child)))
+            .map(|k| n + k)
+            .unwrap_or(top);
+        let drag = Drag::new(&placements, &fixed, &relations, index)?;
+        Ok(AssemblyDrag { drag, flex, top_level: n })
+    }
+
+    /// The placements and relations a solve works on.
+    fn setup(&self, parts: &mut Parts) -> SolveSetup {
         let index: HashMap<u32, usize> = self.components.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
         let mut placements: Vec<Frame> = self.components.iter().map(|c| c.placement).collect();
         let mut fixed: Vec<bool> = self.components.iter().map(|c| c.fixed).collect();
@@ -1136,14 +1242,15 @@ impl Assembly {
                 (Err(e), _) | (_, Err(e)) => states.push((m.id, MateState::Invalid(e))),
             }
         }
-        let SolveReport { mates: solved, components } = mates::solve(&mut placements, &fixed, &relations);
-        for (k, st) in solved.into_iter().skip(inner_relations).enumerate() {
-            if let Some(&o) = owners.get(k) {
-                states[o].1 = st;
-            }
-        }
+        let flex = flex.into_iter().map(|(i, _, d)| (i, d)).collect();
+        SolveSetup { placements, fixed, relations, inner_relations, owners, states, flex }
+    }
+
+    /// Takes the solved `placements`: the top-level components' and, after them, those of
+    /// the components of flexible subassemblies listed in `flex`.
+    fn store(&mut self, flex: &[(usize, u32)], placements: &[Frame]) {
         let n = self.components.len();
-        for (c, p) in self.components.iter_mut().zip(&placements) {
+        for (c, p) in self.components.iter_mut().zip(placements) {
             c.placement = *p;
         }
         // Only subassemblies that loaded are solved; the rest keep what they had.
@@ -1151,26 +1258,11 @@ impl Assembly {
         for i in &solved_flex {
             self.components[*i].flex_placements.clear();
         }
-        for ((i, _, d), p) in flex.iter().zip(placements.iter().skip(n)) {
+        for ((i, d), p) in flex.iter().zip(placements.iter().skip(n)) {
             let c = &mut self.components[*i];
             let placement = mates::relative(&c.placement, p);
             c.flex_placements.push(FlexPlacement { component: *d, placement });
         }
-        let mut components: Vec<(u32, Definition)> =
-            self.components.iter().map(|c| c.id).zip(components).collect();
-        // A component on a mate that could not be resolved is not known to be defined.
-        for (m, st) in self.mates.iter().zip(&states) {
-            if matches!(st.1, MateState::Invalid(_)) {
-                for cid in [m.a.component, m.b.component].into_iter().flatten() {
-                    if let Some(c) = components.iter_mut().find(|c| c.0 == cid) {
-                        if c.1 == Definition::FullyDefined {
-                            c.1 = Definition::UnderDefined(1);
-                        }
-                    }
-                }
-            }
-        }
-        AssemblyStatus { mates: states, components }
     }
 
     /// A lock mate that holds `b` where it is now relative to `a`.
@@ -1473,6 +1565,7 @@ fn file_properties(
 mod tests {
     use super::*;
     use crate::document::{BodyOp, Dim, EndCondition, ExtrudeFeature, FeatureKind, SketchFeature};
+    use crate::mates::DragGoal;
     use anvil_kernel::{v2, v3};
 
     /// A `w` x `d` x `h` block with its corner at the origin, extruded up from the front
@@ -1775,6 +1868,41 @@ mod tests {
         s.add_mate(MateKind::Coincident, Alignment::Aligned, on(rail, rf), on(car, cf));
         parts.insert_assembly("sub/slide.anvasm", s);
         (rail, car)
+    }
+
+    #[test]
+    fn dragging_a_part_drags_its_subassembly_or_inside_a_flexible_one_the_part() {
+        let mut parts = Parts::new(".");
+        let (rail, car) = slide(&mut parts);
+        let mut asm = Assembly::new();
+        let s = asm.add_component("sub/slide.anvasm", None, Frame::WORLD);
+        assert!(asm.component(s).is_some_and(|c| c.fixed));
+        asm.solve(&mut parts);
+        // Rigid and fixed: grabbing the car grabs the whole subassembly, which is fixed.
+        assert_eq!(asm.start_drag(&mut parts, &[s, car]).err(), Some(DragRefusal::Fixed));
+        assert_eq!(asm.start_drag(&mut parts, &[99]).err(), Some(DragRefusal::Missing));
+        // Flexible: the car slides along the rail inside it, and only the car moves.
+        asm.set_flexible(s, true).expect("a subassembly");
+        assert!(asm.solve(&mut parts).ok());
+        let mut d = asm.start_drag(&mut parts, &[s, car]).expect("the car can move");
+        assert_eq!(d.dragged(&asm), Some((s, Some(car))));
+        assert_eq!(d.drag.freedom(), 1);
+        let n = asm.components.len();
+        assert_eq!(d.carrier(&asm, &[s, car]), Some(d.drag.component()));
+        assert_eq!(d.carrier(&asm, &[s, rail]).map(|i| i >= n), Some(true));
+        let point = v3(5.0, 5.0, 5.0);
+        let placements = d.drag.to(DragGoal::Move { point, target: v3(12.0, 40.0, 30.0) }).to_vec();
+        d.apply(&mut asm, &placements);
+        let c = asm.component(s).expect("slide").clone();
+        assert_eq!(c.placement, Frame::WORLD);
+        let at = |id: u32| c.flex_placements.iter().find(|f| f.component == id).map(|f| f.placement.origin);
+        assert!(at(car).is_some_and(|p| (p - v3(7.0, 0.0, 5.0)).length() < 1e-9), "{:?}", c.flex_placements);
+        assert!(at(rail).is_some_and(|p| p.length() < 1e-9), "{:?}", c.flex_placements);
+        // Solving again keeps it there.
+        assert!(asm.solve(&mut parts).ok());
+        let c = asm.component(s).expect("slide");
+        let car_at = c.flex_placements.iter().find(|f| f.component == car).map(|f| f.placement.origin);
+        assert!(car_at.is_some_and(|p| (p - v3(7.0, 0.0, 5.0)).length() < 1e-9), "{car_at:?}");
     }
 
     #[test]

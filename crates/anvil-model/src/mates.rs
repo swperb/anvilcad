@@ -488,9 +488,16 @@ pub fn measure_now(
     }
 }
 
-/// Places the components to satisfy the relations. `placements` are updated in place;
-/// `fixed` components never move.
-pub fn solve(placements: &mut [Frame], fixed: &[bool], relations: &[Relation]) -> SolveReport {
+/// The checks and grouping every solve starts with.
+struct Prepared {
+    mates: Vec<MateState>,
+    /// Relations that can apply to their entities.
+    usable: Vec<bool>,
+    /// The free components that mates join, by group.
+    groups: std::collections::BTreeMap<usize, Vec<usize>>,
+}
+
+fn prepare(placements: &[Frame], fixed: &[bool], relations: &[Relation]) -> Prepared {
     let n = placements.len();
     let is_fixed = |c: Option<usize>| c.is_none_or(|i| fixed.get(i).copied().unwrap_or(true));
     let mut mates = vec![MateState::Satisfied; relations.len()];
@@ -543,19 +550,21 @@ pub fn solve(placements: &mut [Frame], fixed: &[bool], relations: &[Relation]) -
         let root = find(&mut parent, c);
         groups.entry(root).or_default().push(c);
     }
+    Prepared { mates, usable, groups }
+}
 
+/// Places the components to satisfy the relations. `placements` are updated in place;
+/// `fixed` components never move.
+pub fn solve(placements: &mut [Frame], fixed: &[bool], relations: &[Relation]) -> SolveReport {
+    let n = placements.len();
+    let is_fixed = |c: Option<usize>| c.is_none_or(|i| fixed.get(i).copied().unwrap_or(true));
+    let Prepared { mut mates, usable, groups } = prepare(placements, fixed, relations);
     let mut components: Vec<Definition> = (0..n)
         .map(|c| if is_fixed(Some(c)) { Definition::Fixed } else { Definition::UnderDefined(6) })
         .collect();
     for members in groups.values() {
-        let rels: Vec<usize> = (0..relations.len())
-            .filter(|&i| usable[i])
-            .filter(|&i| {
-                let r = &relations[i];
-                [r.a.component, r.b.component].iter().flatten().any(|c| members.contains(c))
-            })
-            .collect();
-        let mut g = Group::new(placements, members, relations, &rels);
+        let rels = group_relations(relations, &usable, members);
+        let g = Group::new(placements, members, relations, &rels);
         g.pre_align(placements);
         g.solve(placements);
         let residual = g.mate_residuals(placements);
@@ -590,19 +599,34 @@ pub fn solve(placements: &mut [Frame], fixed: &[bool], relations: &[Relation]) -
     SolveReport { mates, components }
 }
 
+/// The usable relations that touch any of `members`.
+fn group_relations(relations: &[Relation], usable: &[bool], members: &[usize]) -> Vec<usize> {
+    (0..relations.len())
+        .filter(|&i| usable[i])
+        .filter(|&i| {
+            let r = &relations[i];
+            [r.a.component, r.b.component].iter().flatten().any(|c| members.contains(c))
+        })
+        .collect()
+}
+
 /// One group of components solved together.
-struct Group<'a> {
+#[derive(Clone, Debug)]
+struct Group {
     members: Vec<usize>,
-    relations: Vec<&'a Relation>,
+    relations: Vec<Relation>,
     /// The resolved alignment and tangent side of each relation.
     signs: Vec<(f64, f64)>,
     /// Model size (mm), so that rotations and directions weigh like lengths.
     scale: f64,
+    /// A member whose unknown turn is about this point (its own coordinates) rather than
+    /// its origin: the pivot of a turn drag.
+    centre: Option<(usize, Vec3)>,
 }
 
-impl<'a> Group<'a> {
-    fn new(placements: &[Frame], members: &[usize], all: &'a [Relation], rels: &[usize]) -> Group<'a> {
-        let relations: Vec<&Relation> = rels.iter().map(|&i| &all[i]).collect();
+impl Group {
+    fn new(placements: &[Frame], members: &[usize], all: &[Relation], rels: &[usize]) -> Group {
+        let relations: Vec<Relation> = rels.iter().map(|&i| all[i]).collect();
         let mut extent: f64 = 1.0;
         let mut signs = Vec::new();
         for r in &relations {
@@ -625,7 +649,7 @@ impl<'a> Group<'a> {
             };
             signs.push((sign, side));
         }
-        Group { members: members.to_vec(), relations, signs, scale: extent }
+        Group { members: members.to_vec(), relations, signs, scale: extent, centre: None }
     }
 
     /// Turns components whose directions point the wrong way for an aligned or
@@ -695,35 +719,150 @@ impl<'a> Group<'a> {
     fn frames(&self, placements: &[Frame], x: &[f64]) -> Vec<Frame> {
         let mut out = placements.to_vec();
         for (k, &c) in self.members.iter().enumerate() {
-            let t = DVec3::new(x[6 * k], x[6 * k + 1], x[6 * k + 2]);
-            let w = DVec3::new(x[6 * k + 3], x[6 * k + 4], x[6 * k + 5]) / self.scale;
-            out[c] = moved(&placements[c], t, w);
+            out[c] = self.member_moved(placements, k, &x[6 * k..6 * k + 6]);
         }
         out
+    }
+
+    /// Member `k` moved by its six unknowns `x`.
+    fn member_moved(&self, placements: &[Frame], k: usize, x: &[f64]) -> Frame {
+        let c = self.members[k];
+        let t = DVec3::new(x[0], x[1], x[2]);
+        let w = DVec3::new(x[3], x[4], x[5]) / self.scale;
+        {
+            match self.centre {
+                Some((m, centre)) if m == c => {
+                    // Turn about the centre: move the origin round it as well.
+                    let f = &placements[c];
+                    let cw = d3(f.to_world3(centre));
+                    let turned = moved(f, DVec3::ZERO, w);
+                    let back = d3(turned.to_world3(centre));
+                    moved(&turned, t + cw - back, DVec3::ZERO)
+                }
+                _ => moved(&placements[c], t, w),
+            }
+        }
+    }
+
+    /// The residuals and their Jacobian, by rows: each relation's rows depend only on
+    /// the unknowns of the (at most two) members it joins, so only those are
+    /// differentiated.
+    fn sparse_jacobian(&self, placements: &[Frame]) -> (Vec<f64>, Vec<SparseRow>) {
+        let h = 1e-7;
+        let mut r = Vec::new();
+        let mut rows: Vec<SparseRow> = Vec::new();
+        let mut frames = placements.to_vec();
+        let mut plus = Vec::new();
+        let mut minus = Vec::new();
+        for k in 0..self.relations.len() {
+            let start = r.len();
+            self.relation_residuals(k, placements, &mut r);
+            let n = r.len() - start;
+            let first = rows.len();
+            rows.extend((0..n).map(|_| SparseRow::default()));
+            let rel = &self.relations[k];
+            let mut sides: Vec<usize> = [rel.a.component, rel.b.component]
+                .into_iter()
+                .flatten()
+                .filter_map(|c| self.members.iter().position(|&m| m == c))
+                .collect();
+            sides.dedup();
+            for m in sides {
+                let c = self.members[m];
+                for j in 0..6 {
+                    let mut x = [0.0; 6];
+                    x[j] = h;
+                    frames[c] = self.member_moved(placements, m, &x);
+                    plus.clear();
+                    self.relation_residuals(k, &frames, &mut plus);
+                    x[j] = -h;
+                    frames[c] = self.member_moved(placements, m, &x);
+                    minus.clear();
+                    self.relation_residuals(k, &frames, &mut minus);
+                    frames[c] = placements[c];
+                    if plus.len() != n || minus.len() != n {
+                        continue;
+                    }
+                    for i in 0..n {
+                        let d = (plus[i] - minus[i]) / (2.0 * h);
+                        if d != 0.0 {
+                            rows[first + i].push(6 * m + j, d);
+                        }
+                    }
+                }
+            }
+        }
+        (r, rows)
+    }
+
+    /// Puts the mates right again after a drag step: Gauss-Newton with a small damping,
+    /// on the sparse Jacobian. Faster than [`Group::solve`] for large groups, and enough
+    /// for the small corrections a drag step leaves.
+    fn correct(&self, placements: &mut [Frame]) {
+        let nx = 6 * self.members.len();
+        let cost = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
+        let (mut r, mut rows) = self.sparse_jacobian(placements);
+        let mut c = cost(&r);
+        let mut damping = 1e-9;
+        for _ in 0..30 {
+            if c < 1e-24 {
+                break;
+            }
+            let Some(f) = Normal::new(&rows, nx, damping) else { break };
+            let mut g = vec![0.0; nx];
+            for (row, ri) in rows.iter().zip(&r) {
+                for (&j, &v) in row.cols.iter().zip(&row.vals) {
+                    g[j] -= v * ri;
+                }
+            }
+            let step = f.solve(&g);
+            let trial = self.frames(placements, &step);
+            let (rt, _) = self.residuals(&trial);
+            let ct = cost(&rt);
+            if ct.is_finite() && ct < c {
+                for &m in &self.members {
+                    placements[m] = orthonormal(&trial[m]);
+                }
+                (r, rows) = self.sparse_jacobian(placements);
+                c = cost(&r);
+                damping = (damping / 10.0).max(1e-12);
+            } else {
+                damping *= 100.0;
+                if damping > 1e3 {
+                    break;
+                }
+            }
+        }
     }
 
     /// All residuals, and the slice each relation owns.
     fn residuals(&self, frames: &[Frame]) -> (Vec<f64>, Vec<std::ops::Range<usize>>) {
         let mut out = Vec::new();
         let mut spans = Vec::new();
-        for (r, &(sign, side)) in self.relations.iter().zip(&self.signs) {
+        for k in 0..self.relations.len() {
             let start = out.len();
-            let fa = r.a.component.map(|c| frames[c]).unwrap_or(Frame::WORLD);
-            let fb = r.b.component.map(|c| frames[c]).unwrap_or(Frame::WORLD);
-            let mut e = Eqs { out: &mut out, scale: self.scale };
-            if let MateKind::Lock { relative: rel } = r.kind {
-                let want = compose(&fa, &rel);
-                e.len3(d3(fb.origin) - d3(want.origin));
-                e.dir3(d3(fb.x) - d3(want.x));
-                e.dir3(d3(fb.y) - d3(want.y));
-            } else {
-                let (wa, wb) = (world(&fa, &r.a.shape), world(&fb, &r.b.shape));
-                // Pairs were checked before solving.
-                let _ = residuals(&r.kind, &wa, &wb, sign, side, &mut e);
-            }
+            self.relation_residuals(k, frames, &mut out);
             spans.push(start..out.len());
         }
         (out, spans)
+    }
+
+    /// The residuals of relation `k`, appended to `out`.
+    fn relation_residuals(&self, k: usize, frames: &[Frame], out: &mut Vec<f64>) {
+        let (r, (sign, side)) = (&self.relations[k], self.signs[k]);
+        let fa = r.a.component.map(|c| frames[c]).unwrap_or(Frame::WORLD);
+        let fb = r.b.component.map(|c| frames[c]).unwrap_or(Frame::WORLD);
+        let mut e = Eqs { out, scale: self.scale };
+        if let MateKind::Lock { relative: rel } = r.kind {
+            let want = compose(&fa, &rel);
+            e.len3(d3(fb.origin) - d3(want.origin));
+            e.dir3(d3(fb.x) - d3(want.x));
+            e.dir3(d3(fb.y) - d3(want.y));
+        } else {
+            let (wa, wb) = (world(&fa, &r.a.shape), world(&fb, &r.b.shape));
+            // Pairs were checked before solving.
+            let _ = residuals(&r.kind, &wa, &wb, sign, side, &mut e);
+        }
     }
 
     fn mate_residuals(&self, placements: &[Frame]) -> Vec<f64> {
@@ -751,7 +890,7 @@ impl<'a> Group<'a> {
         cols
     }
 
-    fn solve(&mut self, placements: &mut [Frame]) {
+    fn solve(&self, placements: &mut [Frame]) {
         let nx = 6 * self.members.len();
         let cost = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
         let (mut r, _) = self.residuals(placements);
@@ -863,6 +1002,529 @@ impl<'a> Group<'a> {
             })
             .collect()
     }
+}
+
+/// What a drag asks of the dragged component.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragGoal {
+    /// Pull `point`, in the component's own coordinates, toward `target` in the
+    /// assembly's: a move drag.
+    Move { point: Vec3, target: Vec3 },
+    /// Turn by the rotation vector `turn` (assembly coordinates, radians) from where the
+    /// drag began, about `pivot` in the component's own coordinates: a turn drag.
+    Turn { pivot: Vec3, turn: Vec3 },
+}
+
+/// Why a component cannot be dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragRefusal {
+    /// There is no such component.
+    Missing,
+    Fixed,
+    /// Its mates leave it no freedom.
+    FullyDefined,
+    /// Its mates leave it no freedom, and some of them do not hold.
+    OverDefined,
+}
+
+/// μ for the null-space projector, as a fraction of JᵀJ's largest diagonal entry. A
+/// long chain of components has constrained motions with eigenvalues near 1e-5 of the
+/// largest; the projector lets (μ/λ)² of them through, so μ must sit well below.
+const PROJECTOR_DAMPING: f64 = 1e-11;
+/// Motions whose free part has a squared size below this are rounding and the
+/// projector's leak, not motions the mates allow.
+const FREE_NOISE: f64 = 1e-8;
+/// Most steps one [`Drag::to`] takes.
+const DRAG_STEPS: usize = 60;
+/// Largest turn (radians) one drag step takes, so the linearised step stays good.
+const DRAG_MAX_TURN: f64 = 0.2;
+
+/// A component being dragged within the freedom its mates leave, as described under
+/// "Dragging components" in `docs/re/assemblies-and-mates.md`.
+///
+/// Only the group of components that mates join to the dragged one is solved; the other
+/// placements never change. The drag owns its data, so it can run on a worker thread.
+#[derive(Clone, Debug)]
+pub struct Drag {
+    placements: Vec<Frame>,
+    start: Vec<Frame>,
+    group: Group,
+    /// The dragged component, as an index into the placements and into the group.
+    component: usize,
+    member: usize,
+    freedom: usize,
+}
+
+impl Drag {
+    /// Starts dragging `component`. `placements` should be solved already: the drag keeps
+    /// the mates as they are and moves within their freedom.
+    pub fn new(
+        placements: &[Frame],
+        fixed: &[bool],
+        relations: &[Relation],
+        component: usize,
+    ) -> Result<Drag, DragRefusal> {
+        if component >= placements.len() {
+            return Err(DragRefusal::Missing);
+        }
+        if fixed.get(component).copied().unwrap_or(true) {
+            return Err(DragRefusal::Fixed);
+        }
+        let Prepared { usable, groups, .. } = prepare(placements, fixed, relations);
+        let members =
+            groups.into_values().find(|m| m.contains(&component)).unwrap_or_else(|| vec![component]);
+        let rels = group_relations(relations, &usable, &members);
+        let group = Group::new(placements, &members, relations, &rels);
+        let member = members.iter().position(|&m| m == component).unwrap_or(0);
+        let mut drag = Drag {
+            placements: placements.to_vec(),
+            start: placements.to_vec(),
+            group,
+            component,
+            member,
+            freedom: 0,
+        };
+        // The free motions restricted to the dragged component's six unknowns: the rank
+        // of that block of the projector onto them.
+        let projector = drag.projector();
+        let base = 6 * member;
+        let mut block = vec![vec![0.0; 6]; 6];
+        for j in 0..6 {
+            let mut e = vec![0.0; 6 * drag.group.members.len()];
+            e[base + j] = 1.0;
+            let pe = projector.apply(&e);
+            for i in 0..6 {
+                block[i][j] = pe[base + i];
+            }
+        }
+        // Symmetric up to rounding; make it exactly so.
+        let block: Vec<Vec<f64>> =
+            (0..6).map(|i| (0..6).map(|j| 0.5 * (block[i][j] + block[j][i])).collect()).collect();
+        let (vals, _) = jacobi_eigen(block);
+        let freedom = vals.iter().filter(|&&v| v > 1e-6).count();
+        let group = drag.group;
+        if freedom == 0 {
+            let tol = LINEAR_TOLERANCE.max(group.scale * ANGULAR_TOLERANCE) * 10.0;
+            let broken = group.mate_residuals(placements).iter().any(|&r| r > tol);
+            return Err(if broken { DragRefusal::OverDefined } else { DragRefusal::FullyDefined });
+        }
+        drag.group = group;
+        drag.freedom = freedom;
+        Ok(drag)
+    }
+
+    /// How many independent ways the dragged component can move.
+    pub fn freedom(&self) -> usize {
+        self.freedom
+    }
+
+    /// The dragged component's index into the placements.
+    pub fn component(&self) -> usize {
+        self.component
+    }
+
+    /// Every placement as the drag has left it.
+    pub fn placements(&self) -> &[Frame] {
+        &self.placements
+    }
+
+    /// The placements as they were when the drag began.
+    pub fn start(&self) -> &[Frame] {
+        &self.start
+    }
+
+    /// Moves toward `goal`, from where the last call left things, and returns the
+    /// placements. The mates hold throughout; where the goal cannot be reached the
+    /// component stops at the nearest place its freedom allows.
+    pub fn to(&mut self, goal: DragGoal) -> &[Frame] {
+        self.group.centre = match goal {
+            DragGoal::Move { .. } => None,
+            DragGoal::Turn { pivot, .. } => Some((self.component, pivot)),
+        };
+        let mut err = self.goal_error(&self.placements, goal);
+        for _ in 0..DRAG_STEPS {
+            if err.length() < LINEAR_TOLERANCE * 1e-3 {
+                break;
+            }
+            let Some((mut dx, mut predicted)) = self.step(goal, err) else { break };
+            // Keep each step's turn small enough for the linearisation to hold.
+            let turn = (0..self.group.members.len())
+                .map(|k| DVec3::new(dx[6 * k + 3], dx[6 * k + 4], dx[6 * k + 5]).length() / self.group.scale)
+                .fold(0.0, f64::max);
+            if turn > DRAG_MAX_TURN {
+                let f = DRAG_MAX_TURN / turn;
+                dx.iter_mut().for_each(|v| *v *= f);
+                predicted *= f;
+            }
+            // Take the step and put the mates right again; keep it if the mates hold and it
+            // got no further from the goal (to rounding), otherwise try shorter steps.
+            let f0 = err.length_squared();
+            let mut accepted = None;
+            let mut alpha = 1.0;
+            for _ in 0..12 {
+                let scaled: Vec<f64> = dx.iter().map(|v| v * alpha).collect();
+                if let Some((trial, e)) = self.trial(&scaled, goal) {
+                    if e.length_squared() <= f0 * (1.0 + 1e-12) {
+                        accepted = Some((trial, e));
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            let Some((trial, e)) = accepted else { break };
+            dx.iter_mut().for_each(|v| *v *= alpha);
+            predicted *= alpha;
+            let small = dx.iter().map(|v| v * v).sum::<f64>().sqrt() < 1e-13 * self.group.scale.max(1.0)
+                || predicted.length() < 1e-13 * self.group.scale.max(1.0);
+            self.placements = trial;
+            err = e;
+            if small {
+                break;
+            }
+        }
+        &self.placements
+    }
+
+    /// The placements after taking step `dx` and solving the mates again, and what is left
+    /// of the goal there; `None` when the mates could not be made to hold again.
+    fn trial(&self, dx: &[f64], goal: DragGoal) -> Option<(Vec<Frame>, DVec3)> {
+        let mut trial = self.group.frames(&self.placements, dx);
+        for &m in &self.group.members {
+            trial[m] = orthonormal(&trial[m]);
+        }
+        self.group.correct(&mut trial);
+        let tol = LINEAR_TOLERANCE.max(self.group.scale * ANGULAR_TOLERANCE);
+        if self.group.mate_residuals(&trial).iter().any(|&r| r > tol) {
+            return None;
+        }
+        let e = self.goal_error(&trial, goal);
+        Some((trial, e))
+    }
+
+    /// What is left of the goal: the offset from the grabbed point to the target (mm), or
+    /// the turn still to make (radians) times the model size, so both weigh like lengths.
+    fn goal_error(&self, placements: &[Frame], goal: DragGoal) -> DVec3 {
+        let f = &placements[self.component];
+        match goal {
+            DragGoal::Move { point, target } => d3(target) - d3(f.to_world3(point)),
+            DragGoal::Turn { turn, .. } => {
+                let want = moved(&self.start[self.component], DVec3::ZERO, d3(turn));
+                rotation_between(f, &want) * self.group.scale
+            }
+        }
+    }
+
+    /// The projector onto the motions of the group that keep every mate, to first order
+    /// (the null space of the mate equations' Jacobian), at the current placements.
+    fn projector(&self) -> Projector {
+        if self.group.relations.is_empty() {
+            return Projector(None);
+        }
+        let (_, rows) = self.group.sparse_jacobian(&self.placements);
+        Projector(Normal::new(&rows, 6 * self.group.members.len(), PROJECTOR_DAMPING))
+    }
+
+    /// One linearised step toward the goal, over the motions that keep every mate, and
+    /// what it is expected to achieve; `None` when no free motion helps.
+    fn step(&self, goal: DragGoal, err: DVec3) -> Option<(Vec<f64>, DVec3)> {
+        let nx = 6 * self.group.members.len();
+        let s = self.group.scale;
+        let f = &self.placements[self.component];
+        // The point the component's unknown turn is about.
+        let o = match self.group.centre {
+            Some((_, c)) => d3(f.to_world3(c)),
+            None => d3(f.origin),
+        };
+        let base = 6 * self.member;
+        // Rows over the unknowns: how a world point `p` on the component moves (one row
+        // per axis), and how the component turns.
+        let point_rows = |p: DVec3| -> [Vec<f64>; 3] {
+            let r = p - o;
+            std::array::from_fn(|i| {
+                let mut row = vec![0.0; nx];
+                row[base + i] = 1.0;
+                for j in 0..3 {
+                    // Turning by w moves p by w × r: d/dwⱼ = eⱼ × r.
+                    let mut ej = DVec3::ZERO;
+                    ej[j] = 1.0;
+                    row[base + 3 + j] = ej.cross(r)[i] / s;
+                }
+                row
+            })
+        };
+        let turn_rows = || -> [Vec<f64>; 3] {
+            std::array::from_fn(|i| {
+                let mut row = vec![0.0; nx];
+                row[base + 3 + i] = 1.0;
+                row
+            })
+        };
+        // `g` is what a motion does to the goal; `c` is what the first stage keeps still:
+        // the component's turn for a move drag, its pivot for a turn drag.
+        let (g, c) = match goal {
+            DragGoal::Move { point, .. } => (point_rows(d3(f.to_world3(point))), turn_rows()),
+            DragGoal::Turn { pivot, .. } => (turn_rows(), point_rows(d3(f.to_world3(pivot)))),
+        };
+        let p = self.projector();
+        let pg: Vec<Vec<f64>> = g.iter().map(|v| p.apply(v)).collect();
+        let pc: Vec<Vec<f64>> = c.iter().map(|v| p.apply(v)).collect();
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        // Stage one: free motions that also keep `c` still. Their projector is
+        // P − P Cᵀ (C P Cᵀ)⁺ C P.
+        let cpc: Vec<Vec<f64>> = (0..3).map(|i| (0..3).map(|j| dot(&c[i], &pc[j])).collect()).collect();
+        let cpc_inv = pseudo_inverse(cpc);
+        let p1g: Vec<Vec<f64>> = pg
+            .iter()
+            .map(|v| {
+                let cv: Vec<f64> = pc.iter().map(|pcj| dot(pcj, v)).collect();
+                let mut out = v.clone();
+                for (j, pcj) in pc.iter().enumerate() {
+                    let k: f64 = (0..3).map(|l| cpc_inv[j][l] * cv[l]).sum();
+                    out.iter_mut().zip(pcj).for_each(|(o, a)| *o -= k * a);
+                }
+                out
+            })
+            .collect();
+        // The least-norm motion in that space that best matches the goal:
+        // dx = P₁Gᵀ (G P₁ Gᵀ)⁺ e.
+        let s1: Vec<Vec<f64>> = (0..3).map(|i| (0..3).map(|j| dot(&g[i], &p1g[j])).collect()).collect();
+        let s1_inv = pseudo_inverse(s1.clone());
+        let e = err.to_array();
+        let u: Vec<f64> = (0..3).map(|i| (0..3).map(|j| s1_inv[i][j] * e[j]).sum()).collect();
+        let mut dx = vec![0.0; nx];
+        for (ui, v) in u.iter().zip(&p1g) {
+            dx.iter_mut().zip(v).for_each(|(d, a)| *d += ui * a);
+        }
+        let mut reached = DVec3::from_array(std::array::from_fn(|i| (0..3).map(|j| s1[i][j] * u[j]).sum()));
+        // Stage two: the rest of the goal, with the free motions that move `c`: the span
+        // of P Cᵀ.
+        let q = orthonormal_rows(&pc, FREE_NOISE.sqrt());
+        if !q.is_empty() {
+            let a2: Vec<DVec3> =
+                q.iter().map(|qi| DVec3::from_array(std::array::from_fn(|i| dot(&g[i], qi)))).collect();
+            // A move drag that cannot reach the pointer turns the component; how far the
+            // grabbed point swings then bends, so the plain least-squares step overshoots
+            // (twice over for a point pulled straight out from a pin's axis). The second
+            // derivative of the grabbed point under a turn w about `o` is w × (w × r),
+            // which takes ½(e rᵀ + r eᵀ) − (e·r) I off the turn block of the cost's
+            // Hessian: Newton's step, kept while it stays a descent.
+            let rest = err - reached;
+            let bend = match goal {
+                DragGoal::Move { point, .. } => {
+                    let r = d3(f.to_world3(point)) - o;
+                    let w: Vec<DVec3> =
+                        q.iter().map(|qi| DVec3::new(qi[base + 3], qi[base + 4], qi[base + 5]) / s).collect();
+                    let m = |a: DVec3, b: DVec3| {
+                        0.5 * (a.dot(rest) * b.dot(r) + a.dot(r) * b.dot(rest)) - rest.dot(r) * a.dot(b)
+                    };
+                    Some(
+                        w.iter()
+                            .map(|wi| w.iter().map(|wj| m(*wi, *wj)).collect::<Vec<f64>>())
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                DragGoal::Turn { .. } => None,
+            };
+            let coef = bend.and_then(|b| newton(&a2, &b, rest)).unwrap_or_else(|| least_norm(&a2, rest));
+            for ((qi, ci), col) in q.iter().zip(&coef).zip(&a2) {
+                dx.iter_mut().zip(qi).for_each(|(d, a)| *d += ci * a);
+                reached += *col * *ci;
+            }
+        }
+        dx.iter().any(|v| *v != 0.0).then_some((dx, reached))
+    }
+}
+
+/// One row of a sparse matrix: its non-zero columns and their values.
+#[derive(Clone, Debug, Default)]
+struct SparseRow {
+    cols: Vec<usize>,
+    vals: Vec<f64>,
+}
+
+impl SparseRow {
+    fn push(&mut self, col: usize, val: f64) {
+        self.cols.push(col);
+        self.vals.push(val);
+    }
+}
+
+/// The Cholesky factor of JᵀJ + μI, with μ a small fraction of JᵀJ's largest diagonal
+/// entry, for least-squares steps and for projecting onto J's null space.
+#[derive(Clone, Debug)]
+struct Normal {
+    /// Lower triangle, by rows.
+    l: Vec<Vec<f64>>,
+    mu: f64,
+}
+
+impl Normal {
+    fn new(rows: &[SparseRow], nx: usize, damping: f64) -> Option<Normal> {
+        let mut a = vec![vec![0.0; nx]; nx];
+        for row in rows {
+            for (p, (&i, &vi)) in row.cols.iter().zip(&row.vals).enumerate() {
+                for (&j, &vj) in row.cols[..=p].iter().zip(&row.vals[..=p]) {
+                    let (hi, lo) = if i >= j { (i, j) } else { (j, i) };
+                    a[hi][lo] += vi * vj;
+                }
+            }
+        }
+        let top = (0..nx).map(|i| a[i][i]).fold(0.0, f64::max).max(1e-300);
+        let mu = damping * top;
+        for (i, row) in a.iter_mut().enumerate() {
+            row[i] += mu;
+        }
+        // In place: a becomes L.
+        for j in 0..nx {
+            let d = a[j][j] - a[j][..j].iter().map(|v| v * v).sum::<f64>();
+            if d <= 0.0 || !d.is_finite() {
+                return None;
+            }
+            let d = d.sqrt();
+            a[j][j] = d;
+            for i in j + 1..nx {
+                let (head, tail) = a.split_at_mut(i);
+                let v = (tail[0][j]
+                    - tail[0][..j].iter().zip(&head[j][..j]).map(|(x, y)| x * y).sum::<f64>())
+                    / d;
+                tail[0][j] = v;
+            }
+            a[j].truncate(j + 1);
+        }
+        Some(Normal { l: a, mu })
+    }
+
+    /// (JᵀJ + μI)⁻¹ b.
+    fn solve(&self, b: &[f64]) -> Vec<f64> {
+        let n = self.l.len();
+        let mut y = b.to_vec();
+        for i in 0..n {
+            let s: f64 = self.l[i][..i].iter().zip(&y[..i]).map(|(a, b)| a * b).sum();
+            y[i] = (y[i] - s) / self.l[i][i];
+        }
+        for i in (0..n).rev() {
+            let s: f64 = (i + 1..n).map(|k| self.l[k][i] * y[k]).sum();
+            y[i] = (y[i] - s) / self.l[i][i];
+        }
+        y
+    }
+}
+
+/// The projector onto the null space of a Jacobian, applied as μ (JᵀJ + μI)⁻¹ twice:
+/// directions in the null space pass unchanged, the others are scaled by (μ / λ)², far
+/// below rounding. `None` stands for no equations: everything is free.
+struct Projector(Option<Normal>);
+
+impl Projector {
+    fn apply(&self, v: &[f64]) -> Vec<f64> {
+        let Some(n) = &self.0 else { return v.to_vec() };
+        let once: Vec<f64> = n.solve(v).into_iter().map(|x| x * n.mu).collect();
+        n.solve(&once).into_iter().map(|x| x * n.mu).collect()
+    }
+}
+
+/// The pseudo-inverse of a small symmetric matrix whose entries are dot products of
+/// motion rows of about unit size: eigenvalues below [`FREE_NOISE`] are rounding, not
+/// motion.
+fn pseudo_inverse(m: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let n = m.len();
+    let (vals, vecs) = jacobi_eigen(m);
+    let top = vals.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    let mut out = vec![vec![0.0; n]; n];
+    for k in 0..n {
+        if vals[k].abs() > (top * 1e-12).max(FREE_NOISE) {
+            for i in 0..n {
+                for j in 0..n {
+                    out[i][j] += vecs[i][k] * vecs[j][k] / vals[k];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An orthonormal basis of the span of `rows`, leaving out directions shorter than `tol`.
+fn orthonormal_rows(rows: &[Vec<f64>], tol: f64) -> Vec<Vec<f64>> {
+    let mut out: Vec<Vec<f64>> = Vec::new();
+    for r in rows {
+        let mut v = r.clone();
+        // Twice, for rounding.
+        for _ in 0..2 {
+            for q in &out {
+                let d: f64 = q.iter().zip(&v).map(|(a, b)| a * b).sum();
+                v.iter_mut().zip(q).for_each(|(vi, a)| *vi -= d * a);
+            }
+        }
+        let len = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if len > tol {
+            out.push(v.into_iter().map(|x| x / len).collect());
+        }
+    }
+    out
+}
+
+/// The least-norm `y` minimising |Σ yⱼ colsⱼ − e|, by the pseudo-inverse of the 3 × 3
+/// matrix Σ colsⱼ colsⱼᵀ.
+fn least_norm(cols: &[DVec3], e: DVec3) -> Vec<f64> {
+    let mut m = vec![vec![0.0; 3]; 3];
+    for c in cols {
+        let c = c.to_array();
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += c[i] * c[j];
+            }
+        }
+    }
+    let (vals, vecs) = jacobi_eigen(m);
+    let top = vals.iter().cloned().fold(0.0, f64::max);
+    let mut u = DVec3::ZERO;
+    let e = e.to_array();
+    for k in 0..3 {
+        if vals[k] > (top * 1e-12).max(1e-12) {
+            let v = DVec3::new(vecs[0][k], vecs[1][k], vecs[2][k]);
+            let proj = v.x * e[0] + v.y * e[1] + v.z * e[2];
+            u += v * (proj / vals[k]);
+        }
+    }
+    cols.iter().map(|c| c.dot(u)).collect()
+}
+
+/// Newton's step `c` for the cost ½|e − Σ cⱼ colsⱼ|² with `bend` taken off its
+/// Hessian: solves (AᵀA − bend) c = Aᵀe. `None` when that Hessian is not positive
+/// definite, so the step would not go downhill.
+fn newton(cols: &[DVec3], bend: &[Vec<f64>], e: DVec3) -> Option<Vec<f64>> {
+    let n = cols.len();
+    let mut h = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            h[i][j] = cols[i].dot(cols[j]) - bend[i][j];
+        }
+    }
+    let (vals, vecs) = jacobi_eigen(h);
+    let top = vals.iter().cloned().fold(0.0, f64::max);
+    if top <= 1e-12 || vals.iter().any(|&v| v <= top * 1e-9) {
+        return None;
+    }
+    let g: Vec<f64> = cols.iter().map(|c| c.dot(e)).collect();
+    let mut c = vec![0.0; n];
+    for k in 0..n {
+        let proj: f64 = (0..n).map(|i| vecs[i][k] * g[i]).sum::<f64>() / vals[k];
+        for (i, ci) in c.iter_mut().enumerate() {
+            *ci += proj * vecs[i][k];
+        }
+    }
+    Some(c)
+}
+
+/// The rotation vector (radians) of the smallest turn that takes `from`'s axes to `to`'s.
+fn rotation_between(from: &Frame, to: &Frame) -> DVec3 {
+    let m = |f: &Frame| glam::DMat3::from_cols(d3(f.x), d3(f.y), d3(f.z));
+    let r = m(to) * m(from).transpose();
+    let mut q = glam::DQuat::from_mat3(&r).normalize();
+    if q.w < 0.0 {
+        q = -q;
+    }
+    q.to_scaled_axis()
 }
 
 /// Eigenvalues and eigenvectors (as columns) of a symmetric matrix, by cyclic Jacobi
@@ -1181,5 +1843,177 @@ mod tests {
         let back = compose(&a, &r);
         assert!((back.origin - b.origin).length() < 1e-12);
         assert!((back.x - b.x).length() < 1e-12 && (back.z - b.z).length() < 1e-12);
+    }
+
+    fn assert_frame(f: &Frame, origin: Vec3, x: Vec3, z: Vec3) {
+        let close = |a: Vec3, b: Vec3| (a - b).length() < 1e-9;
+        assert!(close(f.origin, origin), "origin {:?}, want {origin:?}", f.origin);
+        assert!(close(f.x, x), "x {:?}, want {x:?}", f.x);
+        assert!(close(f.z, z), "z {:?}, want {z:?}", f.z);
+    }
+
+    /// A pin of radius 4 along its local z, held concentric in a hole along z at (20, 10):
+    /// it can slide along the hole and turn in it.
+    fn pin_in_hole() -> (Vec<Frame>, [bool; 2], Vec<Relation>) {
+        let hole = Shape::Cylinder { origin: vec3(20.0, 10.0, 0.0), axis: Vec3::Z, radius: 4.0 };
+        let pin = Shape::Cylinder { origin: Vec3::ZERO, axis: Vec3::Z, radius: 4.0 };
+        let mates = vec![rel(MateKind::Concentric, Alignment::Closest, (Some(0), hole), (Some(1), pin))];
+        let mut p = vec![Frame::WORLD, at(20.0, 10.0, 0.0)];
+        let rep = solve(&mut p, &[true, false], &mates);
+        assert!(rep.ok(), "{rep:?}");
+        assert_eq!(rep.components[1], Definition::UnderDefined(2));
+        (p, [true, false], mates)
+    }
+
+    #[test]
+    fn dragging_a_pin_slides_and_turns_it_in_its_hole() {
+        let (p, fixed, mates) = pin_in_hole();
+        let mut drag = Drag::new(&p, &fixed, &mates, 1).unwrap();
+        assert_eq!(drag.freedom(), 2);
+        // Grab the pin's side at height 3 and pull it up 12 mm and round to the +y side,
+        // further out than the pin reaches: it slides up 12 and turns a quarter turn, and
+        // the grabbed point stops on the pin's radius.
+        let point = vec3(4.0, 0.0, 3.0);
+        let out = drag.to(DragGoal::Move { point, target: vec3(20.0, 18.0, 15.0) }).to_vec();
+        assert_frame(&out[1], vec3(20.0, 10.0, 12.0), Vec3::Y, Vec3::Z);
+        assert!((out[1].to_world3(point) - vec3(20.0, 14.0, 15.0)).length() < 1e-9);
+        // The fixed plate never moves.
+        assert_eq!(out[0], Frame::WORLD);
+        // Pulling straight along the axis slides it back without turning it.
+        let out = drag.to(DragGoal::Move { point, target: vec3(20.0, 14.0, -2.0) }).to_vec();
+        assert_frame(&out[1], vec3(20.0, 10.0, -5.0), Vec3::Y, Vec3::Z);
+    }
+
+    #[test]
+    fn turning_a_pin_keeps_only_the_turn_about_its_axis() {
+        let (p, fixed, mates) = pin_in_hole();
+        let pivot = vec3(0.0, 0.0, 5.0);
+        let mut drag = Drag::new(&p, &fixed, &mates, 1).unwrap();
+        let a = 0.7f64;
+        let out = drag.to(DragGoal::Turn { pivot, turn: vec3(0.0, 0.0, a) }).to_vec();
+        assert_frame(&out[1], vec3(20.0, 10.0, 0.0), vec3(a.cos(), a.sin(), 0.0), Vec3::Z);
+        // A turn about an axis across the hole is not free: nothing moves.
+        let mut drag = Drag::new(&p, &fixed, &mates, 1).unwrap();
+        let out = drag.to(DragGoal::Turn { pivot, turn: vec3(0.5, 0.0, 0.0) }).to_vec();
+        assert_frame(&out[1], vec3(20.0, 10.0, 0.0), Vec3::X, Vec3::Z);
+    }
+
+    /// A 10 mm block on a fixed block, its bottom on the top face and its left face flush
+    /// with the left face: it can only slide along y.
+    fn slider() -> (Vec<Frame>, Vec<bool>, Vec<Relation>) {
+        let mates = vec![
+            rel(MateKind::Coincident, Alignment::AntiAligned, (Some(0), top()), (Some(1), bottom())),
+            rel(MateKind::Coincident, Alignment::Aligned, (Some(0), left()), (Some(1), left())),
+        ];
+        let mut p = vec![Frame::WORLD, at(0.0, 3.0, 10.0)];
+        let rep = solve(&mut p, &[true, false], &mates);
+        assert!(rep.ok(), "{rep:?}");
+        assert_eq!(rep.components[1], Definition::UnderDefined(1));
+        (p, vec![true, false], mates)
+    }
+
+    #[test]
+    fn dragging_a_slider_moves_it_only_along_its_slide() {
+        let (p, fixed, mates) = slider();
+        let mut drag = Drag::new(&p, &fixed, &mates, 1).unwrap();
+        assert_eq!(drag.freedom(), 1);
+        // Grab the middle of its top and pull up, across and along: only the pull along y
+        // is taken.
+        let point = vec3(5.0, 5.0, 10.0);
+        let out = drag.to(DragGoal::Move { point, target: vec3(30.0, 25.0, 40.0) }).to_vec();
+        assert_frame(&out[1], vec3(0.0, 20.0, 10.0), Vec3::X, Vec3::Z);
+        // A turn drag cannot turn it.
+        let out = drag.to(DragGoal::Turn { pivot: point, turn: vec3(0.0, 0.0, 1.0) }).to_vec();
+        assert_frame(&out[1], vec3(0.0, 20.0, 10.0), Vec3::X, Vec3::Z);
+    }
+
+    #[test]
+    fn a_floating_component_slides_with_the_pointer_and_turns_about_its_pivot() {
+        let p = vec![Frame::WORLD, at(5.0, 5.0, 5.0)];
+        let fixed = [true, false];
+        let mut drag = Drag::new(&p, &fixed, &[], 1).unwrap();
+        assert_eq!(drag.freedom(), 6);
+        let point = vec3(10.0, 2.0, 7.0);
+        let out = drag.to(DragGoal::Move { point, target: vec3(-20.0, 4.0, 33.0) }).to_vec();
+        // Pure translation: the grabbed point lands on the target and nothing turns.
+        assert_frame(&out[1], vec3(-30.0, 2.0, 26.0), Vec3::X, Vec3::Z);
+        let mut drag = Drag::new(&p, &fixed, &[], 1).unwrap();
+        let pivot = vec3(5.0, 5.0, 5.0);
+        let a = std::f64::consts::FRAC_PI_2;
+        let out = drag.to(DragGoal::Turn { pivot, turn: vec3(a, 0.0, 0.0) }).to_vec();
+        // A quarter turn about x through the pivot (10, 10, 10): the pivot stays put.
+        assert!((out[1].to_world3(pivot) - vec3(10.0, 10.0, 10.0)).length() < 1e-9);
+        assert_frame(&out[1], vec3(5.0, 15.0, 5.0), Vec3::X, -Vec3::Y);
+    }
+
+    #[test]
+    fn components_mated_to_the_dragged_one_follow_it() {
+        let (mut p, mut fixed, mut mates) = slider();
+        // A third block stacked on the slider, flush with its left and front faces.
+        p.push(at(0.0, 3.0, 20.0));
+        fixed.push(false);
+        mates.push(rel(MateKind::Coincident, Alignment::AntiAligned, (Some(1), top()), (Some(2), bottom())));
+        mates.push(rel(MateKind::Coincident, Alignment::Aligned, (Some(1), left()), (Some(2), left())));
+        mates.push(rel(MateKind::Coincident, Alignment::Aligned, (Some(1), front()), (Some(2), front())));
+        let rep = solve(&mut p, &fixed, &mates);
+        assert!(rep.ok(), "{rep:?}");
+        // Dragging the top block slides both: it has the slider's freedom.
+        let mut drag = Drag::new(&p, &fixed, &mates, 2).unwrap();
+        assert_eq!(drag.freedom(), 1);
+        let out =
+            drag.to(DragGoal::Move { point: vec3(5.0, 5.0, 10.0), target: vec3(0.0, -2.0, 30.0) }).to_vec();
+        assert_frame(&out[1], vec3(0.0, -7.0, 10.0), Vec3::X, Vec3::Z);
+        assert_frame(&out[2], vec3(0.0, -7.0, 20.0), Vec3::X, Vec3::Z);
+        assert_eq!(drag.start()[2].origin, vec3(0.0, 3.0, 20.0));
+    }
+
+    #[test]
+    fn fixed_and_fully_defined_components_refuse_to_drag() {
+        let mut p = vec![Frame::WORLD, at(3.0, -4.0, 25.0)];
+        let fixed = [true, false];
+        let mates = [
+            rel(MateKind::Coincident, Alignment::AntiAligned, (Some(0), top()), (Some(1), bottom())),
+            rel(MateKind::Coincident, Alignment::Aligned, (Some(0), left()), (Some(1), left())),
+            rel(MateKind::Coincident, Alignment::Aligned, (Some(0), front()), (Some(1), front())),
+        ];
+        solve(&mut p, &fixed, &mates);
+        assert_eq!(Drag::new(&p, &fixed, &mates, 0).err(), Some(DragRefusal::Fixed));
+        assert_eq!(Drag::new(&p, &fixed, &mates, 1).err(), Some(DragRefusal::FullyDefined));
+        assert_eq!(Drag::new(&p, &fixed, &mates, 7).err(), Some(DragRefusal::Missing));
+        // Two faces held 10 mm and 12 mm apart cannot both hold: over defined.
+        let mut p = vec![Frame::WORLD, at(0.0, 0.0, 30.0)];
+        let mut clash = mates.to_vec();
+        clash.push(rel(
+            MateKind::Distance { value: 2.0, flip: false },
+            Alignment::AntiAligned,
+            (Some(0), top()),
+            (Some(1), bottom()),
+        ));
+        solve(&mut p, &fixed, &clash);
+        assert_eq!(Drag::new(&p, &fixed, &clash, 1).err(), Some(DragRefusal::OverDefined));
+    }
+
+    #[test]
+    fn a_door_on_a_hinge_swings_to_follow_the_pointer() {
+        // The hinge pin is 10 mm behind the door's origin along its x; the door's bottom
+        // rests on the floor, so it can only swing about the hinge.
+        let hinge = Shape::Cylinder { origin: Vec3::ZERO, axis: Vec3::Z, radius: 2.0 };
+        let pin = Shape::Cylinder { origin: vec3(-10.0, 0.0, 0.0), axis: Vec3::Z, radius: 2.0 };
+        let floor = plane(Vec3::ZERO, Vec3::Z);
+        let mates = vec![
+            rel(MateKind::Concentric, Alignment::Closest, (Some(0), hinge), (Some(1), pin)),
+            rel(MateKind::Coincident, Alignment::AntiAligned, (Some(0), floor), (Some(1), bottom())),
+        ];
+        let mut p = vec![Frame::WORLD, at(10.0, 0.0, 0.0)];
+        let fixed = [true, false];
+        let rep = solve(&mut p, &fixed, &mates);
+        assert!(rep.ok(), "{rep:?}");
+        let mut drag = Drag::new(&p, &fixed, &mates, 1).unwrap();
+        assert_eq!(drag.freedom(), 1);
+        // Grab its far edge, 30 mm from the hinge, and pull it round past a quarter turn
+        // and out of reach: it swings a quarter turn about the hinge.
+        let point = vec3(20.0, 0.0, 5.0);
+        let out = drag.to(DragGoal::Move { point, target: vec3(0.0, 50.0, 9.0) }).to_vec();
+        assert_frame(&out[1], vec3(0.0, 10.0, 0.0), Vec3::Y, Vec3::Z);
     }
 }

@@ -758,6 +758,7 @@ impl AnvilApp {
             t.finish();
         }
         self.finish_reload();
+        self.finish_component_drag_now();
     }
 
     pub(super) fn in_drawing(&self) -> bool {

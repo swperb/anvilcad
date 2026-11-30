@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 mod assembly;
 mod autosave;
 mod bom;
+mod component_drag;
 mod component_files;
 mod configs;
 mod drawing;
@@ -4267,7 +4268,11 @@ impl AnvilApp {
         if arrows != (0, 0) {
             self.camera.orbit(arrows.0 as f64 * -20.0, arrows.1 as f64 * -20.0);
         }
-        if self.in_assembly() {
+        if self.dragging_component() {
+            if esc {
+                self.cancel_component_drag();
+            }
+        } else if self.in_assembly() {
             if del {
                 self.delete_assembly_selection();
             }

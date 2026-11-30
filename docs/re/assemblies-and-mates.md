@@ -480,8 +480,8 @@ diagnostics** panel, not a copy of any SOLIDWORKS tool.
   satisfied are allowed silently (S26).
 - **Decision.** A failed mate is a reported error, never a panic, and leaves the other
   components solved as well as they can be.
-- **Decision.** Dragging solves with the dragged point pulled towards the pointer as a soft
-  goal, so a component moves only within its remaining DOF (S28).
+- **Decision.** Dragging moves a component only within its remaining DOF (S28); see
+  "Dragging components" for how.
 - **Decision.** A new mate that conflicts asks, as in S21, whether to keep it and break the
   older mate or leave the new one unsolved.
 
@@ -788,6 +788,103 @@ AnvilCAD's names: a **subassembly** is a component whose file is an `.anvasm`; i
   optional path inside a subassembly. Version 1 files read unchanged; they hold no
   subassemblies.
 
+## Dragging components
+
+What AnvilCAD should do when the user drags a component with the mouse: move it within
+the freedom its mates leave, and say plainly when it cannot move. It was written for
+issue #94 and studied the same way as the rest of this file: published help only,
+retrieved and paraphrased as described under "How this was studied", with REA's method of
+marking each finding (`rea-agents` 6.10.1, `third_party/rea` at `3fc0075`). REA's analysis
+tools were not run, because the inputs are prose; no SOLIDWORKS file was read. S28 was
+read again, and S61 to S64 read for the first time, on 2026-11-29. The pages for the Move
+Component and Rotate Component PropertyManagers themselves (`HIDD_DVE_MOVE_COMPONENT.htm`,
+`HIDD_DVE_ROTATE_COMPONENT.htm`) and the Assemblies system options page
+(`HIDD_OPTIONS_ASSEMBLIES.htm`) returned no content and were not used.
+
+| # | Topic | URL | Version |
+|---|---|---|---|
+| S61 | Rotating components (right-drag, triad, Rotate Component) | A + `t_Rotating_a_Component_SWassy.htm` | 2025 |
+| S62 | Moving and rotating components (section index) | A + `HIDD_DVE_ASM_MOVE.htm` | 2025 |
+| S63 | Temporarily fixing or grouping components | A + `HIDD_TEMPORARY_FIX_GROUP.htm` | 2025 |
+| S64 | Collision detection while moving (components moved by mates) | A + `t_Collision_Detection_SWassy.htm` | 2025 |
+
+### What the help says
+
+- **Observed (S28).** Dragging a component in the graphics area moves it within its
+  degrees of freedom. A system option turns dragging off.
+- **Observed (S28, S61).** A component that is fixed or fully defined cannot be moved or
+  rotated. Moving and rotating stay within the freedom its mates allow.
+- **Observed (S61).** Dragging with the right mouse button rotates the component, again
+  within its degrees of freedom.
+- **Observed (S28, S61).** There are also a triad (drag an arm to move along it, a ring to
+  move in its plane or to rotate) and Move and Rotate Component tools with modes: free
+  drag, along the assembly's axes, along an entity (1 DOF on a line, 2 on a plane), about
+  an entity, by a delta, and to a coordinate.
+- **Observed (S64).** Other components can move as a result of mates to the dragged one;
+  collision detection can check them too.
+- **Observed (S63).** Components can be fixed or grouped for the length of a drag only.
+- **Observed (S62, S64).** While moving, the software can detect collisions, stop at a
+  collision, simulate contact (physical dynamics) and show the clearance between
+  components.
+- **Unknown.** How a free drag splits a pointer movement between moving and turning a
+  component that can do both; what point a free right-drag rotates about; how far a
+  rotation goes per unit of pointer movement; whether a drag is one undo step; and what,
+  if anything, is said when a fixed or fully defined component is dragged. The help is
+  silent on all of them.
+
+### AnvilCAD decisions
+
+AnvilCAD's names: a **move drag** and a **turn drag**.
+
+- **Decision.** In the assembly view, with no tool open, dragging a component with the
+  left button is a move drag and Shift with the left button is a turn drag. SOLIDWORKS
+  turns on the right button (S61), but in AnvilCAD the right button pans the view, as it
+  does in parts, so it is not taken for components. There is no option to turn dragging
+  off: a drag that misses every component does nothing.
+- **Decision.** A drag takes the top-level component under the pointer. A part inside a
+  rigid subassembly drags the subassembly; a part inside a flexible one drags the direct
+  component of that subassembly that holds it, since those are what the parent solves.
+- **Decision.** A move drag pulls the point that was grabbed toward the pointer, in the
+  plane through that point facing the view. The component moves only along motions its
+  mates leave free. Sliding is preferred over turning: the solver first uses only the free
+  motions that do not turn the dragged component, and only what they cannot reach is made
+  up by turning. So a floating component slides with the pointer and does not tumble; a
+  pin in a hole slides along its axis and turns about it to follow the pointer around;
+  a component on a hinge swings. When the pointer leaves the path the component can take,
+  the component goes to the nearest place on that path.
+- **Decision.** A turn drag turns the component about the centre of its bounding box.
+  Dragging across the screen turns it about the screen's vertical axis, and up or down
+  about the horizontal axis, half a degree per pixel. Turning about the centre is
+  preferred; where the mates do not allow that, any free motion that turns the component
+  is used. The turn the mates allow is the part of the requested turn that is free.
+- **Decision (Inferred from S64).** Components joined to the dragged one by mates move as
+  the mates need, and their solved positions are kept. Fixed components never move.
+  Temporary fixing and grouping (S63), collision detection, clearance (S64), the triad
+  and the Move and Rotate Component tools' modes (S28, S61) are later work.
+- **Decision.** A fixed component does not move; the status bar says
+  "`<name>` is fixed, so it cannot be dragged. Use Float to let it move." A fully defined
+  one does not move either: "`<name>` is fully defined by its mates, so it cannot be
+  dragged. Delete or suppress a mate to free it." One whose mates are in error and leave
+  it no freedom: "`<name>` is over defined, so it cannot be dragged. Fix its mate errors
+  first." While dragging, the status bar names the component and how many ways it can
+  move.
+- **Decision.** A whole drag is one undo step, made when the button is released. A drag
+  that moves nothing makes no undo step. Escape during a drag puts everything back where
+  it was and makes no undo step.
+- **Decision.** The solve runs on a worker thread, never the UI thread. The UI sends the
+  newest pointer position; the worker skips positions it has not started on, so it never
+  falls behind. While dragging, the view moves the drawn components by their new
+  placements without rebuilding the combined body; the body is rebuilt and the mates
+  solved once more when the drag ends.
+- **Decision (solver).** Each step of the drag solve linearises the mates at the current
+  placements and takes the null space of their Jacobian: the motions that keep every mate.
+  The requested motion (the grabbed point's offset to the pointer, or the remaining turn)
+  is matched in a least-squares sense in two stages, first in the part of that null space
+  that does not turn the component (move drag) or does not move its centre (turn drag),
+  then with the rest. The step is applied and the mates are then solved again from there,
+  so they hold exactly, and the steps repeat until the motion stops changing. The answer
+  is the place on the path the mates allow that is nearest to what was asked for.
+
 ## Unknown or not covered
 
 1. How `.sldasm` files store components, transforms and mates. Nothing here was learnt
@@ -811,3 +908,6 @@ AnvilCAD's names: a **subassembly** is a component whose file is an `.anvasm`; i
     shows for a component whose file is never found, how flexible subassemblies nest and
     treat their fixed components, and what detailed and flat BOM numbering look like (see
     "Subassemblies").
+11. Dragging: how a free drag splits moving from turning, what a free turn turns about and
+    how fast, whether a drag is one undo step, and what is said when a component cannot
+    be dragged (see "Dragging components").
