@@ -209,12 +209,43 @@ When you finish a piece of work in a git worktree, always open a pull request ag
 `main`. Do not leave the work as local commits only.
 
 1. Run the checks in "Engineering standards" and fix anything they report.
-2. Commit with a sign-off, push the worktree's branch to `origin`, and open the pull
+2. Run the security review in the next section and fix what it reports.
+3. Commit with a sign-off, push the worktree's branch to `origin`, and open the pull
    request with `gh pr create`.
-3. Say in the description what changed, how it was tested, and anything that was not
-   verified.
+4. Say in the description what changed, how it was tested, and anything that was not
+   verified, and include the security report.
 
 Do not merge the pull request yourself unless the user asks.
+
+## Security review before every pull request
+
+Every pull request, however small, goes through this before it is opened. It runs locally
+and costs nothing beyond the session; [docs/SECURITY_CHECKS.md](docs/SECURITY_CHECKS.md)
+explains the tools and the score.
+
+1. Commit the work first. `/security-review` reviews the branch's commits and sees an
+   empty diff for staged or uncommitted changes, and the script skips untracked files.
+2. Run `/security-review` on the branch. Fix each high- or medium-severity finding. If you
+   judge one a false positive, say why in the pull request rather than dropping it.
+   Count what is left open.
+3. Run `scripts/security-check.sh --review HIGH,MEDIUM` with those counts (for example
+   `--review 0,0`). It runs cargo-deny, gitleaks and the `unsafe` check against the base
+   and writes `target/security/report.md` with a score out of 10. Fix every finding it
+   lists as new: upgrade or replace the crate, remove the secret (and tell the user it
+   must be revoked, since it is in history), or add the `// SAFETY:` comment that explains
+   why the `unsafe` code is sound. Rerun until it exits 0.
+4. Never make the check pass by editing `deny.toml`, adding an advisory to its `ignore`
+   list or allowing a new licence. Those are the maintainer's decisions: ask.
+5. Put the contents of `target/security/report.md` in the pull request description under
+   "Security review", followed by one line for each `/security-review` finding and what
+   was done about it.
+6. For any finding left open, post an inline review comment on the line it concerns
+   (`gh api repos/{owner}/{repo}/pulls/{number}/comments`), so it is seen in code review.
+
+Findings listed as existing were already on `main`. Do not fix them in an unrelated pull
+request; they are fixed in their own. If cargo-deny or gitleaks is not installed, install
+it as docs/SECURITY_CHECKS.md says; if that is not possible, say in the pull request that
+the check did not run, and never report a score that was not produced by the script.
 
 ## CI and secret scanning: nothing that costs money
 
