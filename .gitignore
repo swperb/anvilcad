@@ -3,3 +3,4 @@
 /.claude/*
 !/.claude/settings.json
 /dist
+__pycache__/
