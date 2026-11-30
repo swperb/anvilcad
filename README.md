@@ -145,6 +145,10 @@ macOS the command-line tools are also inside the app, in
   placements) and reports each component as fixed `(f)`, under defined `(-)` with the
   motions left, fully defined, or over defined `(+)`; mates that conflict, or a distance or
   angle another mate already fixes, are flagged ([spec](docs/re/assemblies-and-mates.md))
+- Drag a component to move it, or Shift-drag to turn it, within the freedom its mates
+  leave; components mated to it follow. The solve runs off the UI thread, a whole drag is
+  one undo step and Esc puts it back; a fixed or fully defined component stays put and the
+  status bar says why
 - Bill of materials in top-level, parts-only and indented views, with part number,
   description, configuration and quantity. It stays current: when a component file is
   saved, replaced, removed or put back on disk, the assembly reads it again in the
