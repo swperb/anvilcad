@@ -365,8 +365,9 @@ impl Sketch {
                 },
                 None => Seg2::Line { a: Vec2::ZERO, b: Vec2::ZERO, source },
             },
-            // Offsetting refuses splines before it gets here; the chord, for completeness.
-            Geom::Spline { .. } | Geom::ControlSpline { .. } => {
+            // Offsetting refuses splines and text before it gets here; the chord, for
+            // completeness.
+            Geom::Spline { .. } | Geom::ControlSpline { .. } | Geom::Text { .. } => {
                 let (a, b) = self.ends(l.e).unwrap_or((0, 0));
                 Seg2::Line { a: self.pos(a), b: self.pos(b), source }
             }
@@ -450,6 +451,9 @@ impl Sketch {
         // sketch-entities.md, "Splines": the offset of a spline is not a spline.
         if sel.iter().any(|&e| self.entities[e].is_spline()) {
             return Err(map_err(OffsetError::Spline));
+        }
+        if sel.iter().any(|&e| self.entities[e].is_text()) {
+            return Err(SketchError::Unsupported("text cannot be offset"));
         }
         let (links, closed) = match sel {
             [e] if matches!(self.entities[*e].geom, Geom::Circle { .. }) => {
@@ -740,6 +744,11 @@ impl Sketch {
                 }
                 Geom::EllipseArc { c, axis1, axis2, a, b } => {
                     Geom::EllipseArc { c: m(c), axis1: m(axis1), axis2: m(axis2), a: m(a), b: m(b) }
+                }
+                // Text turns, scales and mirrors with the move, keeping its shape.
+                Geom::Text { at, text } => {
+                    let text = text.placed(self.pos(at), place);
+                    Geom::Text { at: m(at), text }
                 }
             };
             let construction = self.entities[e].construction;
@@ -1082,12 +1091,25 @@ impl Sketch {
                 moved.push(p);
             }
         }
+        // Text turns and scales with the move; work it out from where the anchor was.
+        let texts: Vec<(EntityId, crate::text::SketchText)> = ids
+            .iter()
+            .filter_map(|&e| match &self.entities[e].geom {
+                Geom::Text { at, text } => Some((e, text.placed(self.pos(*at), &|q| xf.apply(q)))),
+                _ => None,
+            })
+            .collect();
         for &p in &moved {
             let at = xf.apply(self.pos(p));
             self.points[p].x = at.x;
             self.points[p].y = at.y;
         }
         self.scale_radii(&ids, xf.length_factor());
+        for (e, new) in texts {
+            if let Geom::Text { text, .. } = &mut self.entities[e].geom {
+                *text = new;
+            }
+        }
         let inside = |c: &Constraint| {
             c.points().iter().all(|p| moved.contains(p)) && c.entities().iter().all(|e| ids.contains(e))
         };

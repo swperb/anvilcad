@@ -842,6 +842,7 @@ fn sketch_spec(a: &Args) -> Result<SketchSpec, String> {
         splines,
         control_splines,
         points,
+        texts: Vec::new(),
     })
 }
 

@@ -1,7 +1,7 @@
 //! Turns sketch geometry into closed kernel profiles (outer loops with holes).
 
 use crate::ellipse::Ellipse2;
-use crate::sketch::{Constraint, Geom, PointId, Sketch};
+use crate::sketch::{Constraint, EntityId, Geom, PointId, Sketch};
 use anvil_kernel::profile::{point_in_polygon, Loop2, Profile, Seg2};
 use anvil_kernel::Vec2;
 use std::f64::consts::TAU;
@@ -16,6 +16,8 @@ pub enum ProfileError {
     Branching { point: PointId },
     /// Two contours (or one contour with itself) cross.
     SelfIntersecting,
+    /// Text entity `entity` cannot be laid out.
+    Text { entity: EntityId, error: crate::text::TextError },
 }
 
 impl std::fmt::Display for ProfileError {
@@ -29,6 +31,7 @@ impl std::fmt::Display for ProfileError {
                 write!(f, "contour branches at point {point}")
             }
             ProfileError::SelfIntersecting => write!(f, "contours intersect each other"),
+            ProfileError::Text { error, .. } => write!(f, "{error}"),
         }
     }
 }
@@ -121,6 +124,12 @@ impl Sketch {
                         edges.push((ei, roots[a], roots[b]));
                     }
                 }
+                // Text is closed loops of its own, apart from the other curves.
+                Geom::Text { at, ref text } => {
+                    let l = crate::text::layout(text, self.pos(at), ei as u32)
+                        .map_err(|error| ProfileError::Text { entity: ei, error })?;
+                    loops.extend(l.loops);
+                }
                 Geom::Ellipse { .. } => {
                     if let Some((el, _, _)) = crate::ellipse::of(self, ei) {
                         if el.r1 > MERGE_TOL && el.r2 > MERGE_TOL {
@@ -189,6 +198,11 @@ impl Sketch {
         let mut out = Vec::new();
         match self.entities.get(ei).map(|e| &e.geom) {
             Some(Geom::Spline { .. } | Geom::ControlSpline { .. }) => self.push_segments(ei, true, &mut out),
+            Some(Geom::Text { at, text }) => {
+                if let Ok(l) = crate::text::layout(text, self.pos(*at), ei as u32) {
+                    out.extend(l.loops.into_iter().flat_map(|l| l.segs));
+                }
+            }
             Some(_) => out.extend(self.segment_of(ei)),
             None => {}
         }
@@ -233,7 +247,7 @@ impl Sketch {
                     source: src,
                 }
             }
-            Geom::Spline { .. } | Geom::ControlSpline { .. } => return None,
+            Geom::Spline { .. } | Geom::ControlSpline { .. } | Geom::Text { .. } => return None,
             _ => self.segment(ei, true),
         })
     }
@@ -267,9 +281,9 @@ impl Sketch {
             Geom::Circle { .. } | Geom::Ellipse { .. } => {
                 unreachable!("circles and ellipses are handled as whole loops")
             }
-            // Splines are several segments and go through `push_segments`; their chord,
-            // should one ever get here.
-            Geom::Spline { .. } | Geom::ControlSpline { .. } => {
+            // Splines are several segments and go through `push_segments`, and text is
+            // loops of its own; a chord, should one ever get here.
+            Geom::Spline { .. } | Geom::ControlSpline { .. } | Geom::Text { .. } => {
                 let [a, b] = self.entities[ei].ends().unwrap_or([0, 0]);
                 Seg2::Line { a: self.pos(a), b: self.pos(b), source: ei as u32 }
             }
@@ -320,26 +334,51 @@ impl Sketch {
 }
 
 fn any_crossings(polys: &[Vec<Vec2>]) -> bool {
-    let segs: Vec<(usize, usize, Vec2, Vec2)> = polys
+    // Loops whose boxes are apart cannot cross; text makes many small loops, so this
+    // skips most pairs.
+    let boxes: Vec<(Vec2, Vec2)> = polys
         .iter()
-        .enumerate()
-        .flat_map(|(li, p)| {
-            let n = p.len();
-            (0..n).map(move |i| (li, i, p[i], p[(i + 1) % n]))
+        .map(|p| {
+            p.iter().fold(
+                (anvil_kernel::v2(f64::MAX, f64::MAX), anvil_kernel::v2(f64::MIN, f64::MIN)),
+                |(lo, hi), q| {
+                    (
+                        anvil_kernel::v2(lo.x.min(q.x), lo.y.min(q.y)),
+                        anvil_kernel::v2(hi.x.max(q.x), hi.y.max(q.y)),
+                    )
+                },
+            )
         })
         .collect();
-    for i in 0..segs.len() {
-        for j in i + 1..segs.len() {
-            let (la, ia, a0, a1) = segs[i];
-            let (lb, ib, b0, b1) = segs[j];
-            if la == lb {
-                let n = polys[la].len();
+    let edges = |li: usize| {
+        let p = &polys[li];
+        let n = p.len();
+        (0..n).map(move |i| (i, p[i], p[(i + 1) % n]))
+    };
+    for la in 0..polys.len() {
+        // Within one loop: every pair of edges that are not neighbours.
+        let n = polys[la].len();
+        for (ia, a0, a1) in edges(la) {
+            for (ib, b0, b1) in edges(la).skip(ia + 1) {
                 if (ia + 1) % n == ib || (ib + 1) % n == ia {
                     continue; // adjacent segments share an endpoint
                 }
+                if proper_intersect(a0, a1, b0, b1) {
+                    return true;
+                }
             }
-            if proper_intersect(a0, a1, b0, b1) {
-                return true;
+        }
+        for lb in la + 1..polys.len() {
+            let (a, b) = (boxes[la], boxes[lb]);
+            if a.0.x > b.1.x || b.0.x > a.1.x || a.0.y > b.1.y || b.0.y > a.1.y {
+                continue;
+            }
+            for (_, a0, a1) in edges(la) {
+                for (_, b0, b1) in edges(lb) {
+                    if proper_intersect(a0, a1, b0, b1) {
+                        return true;
+                    }
+                }
             }
         }
     }

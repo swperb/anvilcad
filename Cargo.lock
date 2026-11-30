@@ -340,6 +340,7 @@ dependencies = [
  "anvil-kernel",
  "serde",
  "serde_json",
+ "ttf-parser",
 ]
 
 [[package]]

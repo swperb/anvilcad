@@ -143,6 +143,12 @@ Base C is `https://help.solidworks.com/2024/English/api/swconst/`, with pages
 | S79 | Trim entities: overview, Trim PropertyManager, power trim, extending with power trim, corner, trim to closest (read again 2026-11-29 for #214) | A + `c_Trim_Entities.htm`, `HIDD_TRIM_CHOICES.htm`, `t_Trimming_with_Power_Trim.htm`, `t_Extending_with_Power_Trim.htm`, `t_Trimming_with_Corner.htm`, `t_Trimming_with_Trim_to_Closest.htm` | 2025 |
 | S80 | Extend entities (read 2026-11-29) | A + `t_Extend_Entities.htm` | 2025 |
 | S81 | Split entities (read 2026-11-29) | A + `c_split_entities.htm` | 2025 |
+| S82 | Sketch text overview; sketching, editing and dissolving sketch text (read 2026-11-30 for #62) | A + `c_Sketch_Text.htm`, `t_Sketching_Text.htm`, `t_editing_sketch_text.htm`, `t_dissolving_sketch_text.htm` | 2025 |
+| S83 | Using stick fonts | A + `t_using_stick_fonts.htm` | 2025 |
+| S84 | Sketch Text PropertyManager (read again 2026-11-30) | A + `HIDD_DVE_SKETCH_TEXT.htm` | 2025 |
+| S85 | `IModelDoc2::InsertSketchText` (parameters, ranges, remarks) | `https://help.solidworks.com/2024/English/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IModelDoc2~InsertSketchText.html` | 2024 |
+| S86 | `ITextFormat` members; `CharHeight`, `CharSpacingFactor`, `WidthFactor` | same base, `ITextFormat_members.html`, `ITextFormat~CharHeight.html`, `ITextFormat~CharSpacingFactor.html`, `ITextFormat~WidthFactor.html` | 2024 |
+| S87 | `ISketchText` members; `GetCoordinates` | same base, `ISketchText_members.html`, `ISketchText~GetCoordinates.html` | 2024 |
 
 ## Common behaviour
 
@@ -966,6 +972,132 @@ Entities"); this section records what changes for ellipses and splines.
 49. A circle of radius 25 about the ellipse's centre crosses it where x² = 405 and
     y² = 220.
 
+## Text (#62)
+
+Studied on 2026-11-30 for issue #62 from S82–S87, retrieved and handled as in "How this
+was studied" (same retrieval method, text read with a script run with `python3 -I`,
+paraphrased; nothing copied). REA was set up as this session's REA MCP server, with the
+`third_party/rea` submodule at `3fc0075`; its guided workflows were listed, and all of
+them inspect artifacts (binaries, packages, captures), so none was run: the inputs are
+prose pages, and no SOLIDWORKS file, binary or font was studied. REA's method was kept:
+Observed, Inferred, Decision and Unknown apart, each observation citing its source. The
+fonts AnvilCAD bundles are open-licensed files from their own publishers, described in
+`crates/anvil-sketch/fonts/README.md`; they are not SOLIDWORKS material.
+
+### What the sources say
+
+- **Observed (S82, S84).** Text is a sketch entity. It is typed into a text box and
+  appears as it is typed. It can run along selected edges, curves or sketch segments; with
+  nothing selected it runs horizontally from the origin. The sketch can then be extruded
+  or cut, which makes raised or engraved lettering.
+- **Observed (S82).** When the curve the text follows is in the same sketch, the help says
+  to make that curve construction geometry, so it does not become part of the profile.
+- **Observed (S82).** Text is edited by double-clicking it, or from its properties.
+- **Observed (S82).** "Dissolve sketch text" turns text into ordinary sketch entities
+  (lines, arcs, splines) that no longer change with the text.
+- **Observed (S84).** The settings: the text; a link to a custom property; bold, italic and
+  rotation for selected characters (rotation by an inline code); alignment left, centre,
+  right or fully justified; vertical and horizontal flips; width factor (widens each
+  character evenly, by a percentage); spacing (between characters, by a percentage); a
+  font and size, unless the document's font is used. Strikeout, underline and spacing in
+  the font dialog do not apply to sketch text.
+- **Observed (S84, S85).** Alignment and the vertical flip apply only to text along a
+  curve. **Observed (S85).** The API places text by "the starting point of the text
+  block"; the width factor runs from 6 % to 1667 % and the spacing from 1 % to 10000 %
+  (not with full justification).
+- **Observed (S86).** The text format has a character height (in metres or points), a
+  spacing factor that is normally 1 (more spreads characters out), a width factor that
+  stretches the text, an angle ("escapement", in radians), a line spacing, and backwards
+  and upside-down flags.
+- **Observed (S87).** Sketch text has a position (x, y, z) and a text format, and its
+  edges can be listed.
+- **Observed (S83).** Stick fonts (single line, stroke or open loop fonts) are for laser
+  engraving, water jet and CNC machining. SOLIDWORKS has no feature that machines them;
+  the help says to leave such sketches for CAM to use.
+- **Unknown.** Where on the text the start point sits (baseline, top or bottom of the
+  box); whether the height is the capital height, the em size or the cell height; whether
+  kerning is applied; how letters that touch or overlap are made into profiles; what a
+  font missing on another computer does. The pages are silent on each.
+
+### Decisions
+
+- **The entity.** `Geom::Text { at, text }` in `crates/anvil-sketch/src/sketch.rs`: one
+  anchor point and a `SketchText` (`crates/anvil-sketch/src/text.rs`) holding the text,
+  font, height, alignment, angle, width factor, spacing, mirror flag and stroke width. The
+  anchor is an ordinary sketch point, so relations and dimensions place the text and it
+  follows them. Text has no size to dimension itself.
+- **Anchor and height.** The anchor is on the first line's baseline: at its start for
+  left-aligned text, its middle for centred text and its end for right-aligned text
+  (alignment applies to free text too, which is more useful than SOLIDWORKS's rule of only
+  along a curve). The height is the height of the capital letters, measured from the
+  font's "H", as drawing standards measure lettering: 10 mm text has 10 mm capitals.
+- **Lines.** A line break starts a new line 1.6 heights below the last.
+- **Width and spacing.** The width factor stretches each glyph sideways; the spacing
+  scales each character's advance, so 100 % is the font's own spacing. Both are factors
+  in files and scripts and percentages in the panel, within S85's ranges. No kerning is
+  applied: characters advance by their own widths, which keeps the layout predictable and
+  the same on every machine.
+- **Angle and mirror.** The text turns about its anchor by its angle, counter-clockwise.
+  Mirror flips it left to right about the anchor, for lettering moulded or cut to be read
+  from the other side (SOLIDWORKS's horizontal flip). Moving, rotating, scaling or
+  mirroring text with the sketch tools carries its angle, height and mirror flag along.
+- **Fonts.** Two fonts are built in, so a part opens the same everywhere: Source Sans 3
+  (outline, SIL OFL 1.1) and Hershey Sans (single line). Reasons and licences are in
+  `crates/anvil-sketch/fonts/README.md`. Glyphs are read with the `ttf-parser` crate (MIT
+  OR Apache-2.0); the Hershey `.jhf` data with AnvilCAD's own parser.
+- **Outline fonts become exact geometry.** Each glyph contour becomes a closed loop of
+  lines and cubic Bézier spans (a TrueType quadratic is raised to the identical cubic), the
+  same spans splines use, so extrude and cut build exact bodies. A letter's counters are
+  loops inside it, and the sketch's usual nesting rule makes them holes (and a loop inside
+  a counter, an island). Text inside another closed outline nests the same way.
+- **Single-line fonts.** A single-line font's strokes have no area. AnvilCAD gives them
+  the area a round tool of the stroke width covers as it follows them: a disc at every
+  stroke point and a band along every stroke, unioned, which is exact lines and arcs. So
+  Cut with single-line text engraves exactly what a ball or flat cutter of that diameter
+  removes, which SOLIDWORKS cannot do (S83). The stroke width starts at a tenth of the
+  height and must be less than the height. Strokes that meet, within a letter or between
+  letters, merge into one region.
+- **Letters that touch.** Outline letters that touch or overlap (by tight spacing, say)
+  would make regions that share edges or cross. AnvilCAD refuses them with “the letters
+  “A” and “V” touch or overlap ...; increase the spacing” rather than building a bad
+  body. Gaps under 0.2 % of the height count as touching.
+- **Characters a font lacks.** Refused with the characters named, rather than drawn as a
+  box. Hershey Sans covers printable ASCII; Source Sans 3 also covers accented Latin,
+  Greek and Cyrillic.
+- **A missing font.** A part whose text names a font this version does not have (from a
+  later version, say) still opens; the sketch shows the text's anchor only, the panel
+  says which fonts there are, and features that use the sketch fail with that message.
+  Picking a bundled font in the panel fixes it.
+- **Editing.** The Text tool's panel holds the next text's settings; a click places it (on
+  an existing point, the text uses that point as its anchor) and selects it. Selecting text
+  shows the same settings, which change it in place. Dragging text moves its anchor.
+  Typing in the text box is one change for undo, not one per key.
+- **Other tools.** Trim, extend, split, fillet, chamfer and offset refuse text in words;
+  thin features refuse a sketch with text. Construction text is drawn dashed and makes no
+  profile.
+
+### Not done yet
+
+- Text along a curve (with full justification and the vertical flip), per-character bold,
+  italic and rotation, links to custom properties, dissolving text into entities, and
+  fonts other than the bundled two (system or user font files). Listed on issue #62.
+
+### Testable statements (text)
+
+1. Hershey Sans "I" at height 21 with stroke width 2 is one region of area 42 + π
+   (a stadium); extruded 5 it is 5 (42 + π).
+2. Source Sans 3 "Bob 8" at height 10 is four regions (B and 8 with two holes, o and b
+   with one) of total area 115.4618 mm².
+3. "ANVIL" in Source Sans 3 at height 12, extruded 3, is exact with volume
+   3 × 166.4945 mm³.
+4. "OK" cut 1.5 deep into a 50 × 20 × 4 plate removes 1.5 times its area, and the
+   counter of the O stays.
+5. Doubling single-line text's height doubles its strokes' length, not their width.
+6. "AV" at spacing 50 % is refused as touching letters; Hershey "HI" at spacing 40 %
+   with a stroke of 2 merges into one region.
+7. A part saved with text in a font this version lacks reopens, and its extrude fails
+   saying the font is not available and which fonts are.
+
 ## Other entities (recommend deferring)
 
 - **Ellipse.** Specified in "Ellipses" below (S66–S69) and implemented.
@@ -979,10 +1111,8 @@ Entities"); this section records what changes for ellipses and splines.
   takes a focus, an apex and two end points, which does not match the help's description;
   the difference is not explained. **Decision.** Defer.
 - **Spline.** Specified in "Splines" below (S70–S78) and implemented.
-- **Text.** **Observed (S39, S58).** Text is placed along selected curves or edges, or
-  horizontally from the origin, with a font, alignment, flips, width factor and spacing,
-  and can then be extruded or cut. **Decision.** Defer; it needs a font engine and
-  outline conversion.
+- **Text.** Specified in "Text" above (S82–S87) and implemented, except text along a
+  curve.
 
 ## Testable statements
 

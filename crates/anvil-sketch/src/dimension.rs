@@ -185,6 +185,8 @@ pub fn infer(sk: &Sketch, picks: &[Pick], at: Vec2) -> Option<Constraint> {
             Geom::Spline { .. } | Geom::ControlSpline { .. } => {
                 Some(Constraint::ArcLength { entity: e, value: crate::spline::of(sk, e)?.length() })
             }
+            // Text has no size to dimension; its anchor point takes dimensions.
+            Geom::Text { .. } => None,
         },
         [P(p), P(q)] if p != q => point_distance(sk, p, q, at),
         [P(p), E(e)] | [E(e), P(p)] => match geom(e)? {
