@@ -38,7 +38,9 @@ pub fn offset_faces(solid: &Solid, distance: &[f64]) -> Result<Solid> {
     let mut out = solid.clone();
     for (f, face) in out.faces.iter_mut().enumerate() {
         let s = if face.reversed { -distance[f] } else { distance[f] };
-        face.surface = moved(&face.surface, s)?;
+        let pole = face.surface.torus_pole().and_then(|_| pole_point(&face.surface));
+        let reaches_pole = pole.is_some_and(|p| crate::boolean::face_contains(solid, f, p));
+        face.surface = moved(&face.surface, s, reaches_pole)?;
     }
 
     // The faces on each edge.
@@ -91,11 +93,7 @@ pub fn offset_faces(solid: &Solid, distance: &[f64]) -> Result<Solid> {
         faces.dedup();
         edges.dedup();
         let p = solid.vertices[vi].point;
-        let guess = p + faces
-            .iter()
-            .map(|&f| solid.faces[f].normal_at(p) * distance[f])
-            .fold(DVec3::ZERO, |a, b| a + b)
-            / (faces.len().max(1) as f64).sqrt();
+        let guess = p + displacement(faces.iter().map(|&f| (solid.faces[f].normal_at(p), distance[f])));
         let x =
             settle(guess, faces.iter().map(|&f| &out.faces[f].surface), edges.iter().map(|&e| &curves[e]));
         let off_face = faces.iter().map(|&f| signed(&out.faces[f].surface, x).abs()).fold(0.0, f64::max);
@@ -112,11 +110,7 @@ pub fn offset_faces(solid: &Solid, distance: &[f64]) -> Result<Solid> {
         let (a, b) = (out.vertices[e.start.index()].point, out.vertices[e.end.index()].point);
         let old_mid = e.curve.eval(0.5 * (e.t0 + e.t1));
         let mid = old_mid
-            + faces_of[ei]
-                .iter()
-                .map(|&f| solid.faces[f].normal_at(old_mid) * distance[f])
-                .fold(DVec3::ZERO, |x, y| x + y)
-                / (faces_of[ei].len() as f64).sqrt();
+            + displacement(faces_of[ei].iter().map(|&f| (solid.faces[f].normal_at(old_mid), distance[f])));
         let (t0, t1) = span(&c, a, b, e, mid)?;
         out.edges[ei] = Edge { curve: c, start: e.start, end: e.end, t0, t1 };
     }
@@ -142,8 +136,39 @@ pub fn offset_faces(solid: &Solid, distance: &[f64]) -> Result<Solid> {
     Ok(out)
 }
 
-/// `s` moved `d` along its natural normal.
-fn moved(s: &Surface, d: f64) -> Result<Surface> {
+/// The smallest move that carries a point each face's distance along that face's normal,
+/// given as (unit normal, distance) pairs: where the faces meet at an angle, the corner
+/// of their moved planes; where they meet smoothly (the same normal), that one move.
+/// Summing the moves instead would carry a point on a smooth edge twice as far.
+/// Projected onto each plane in turn, which converges on the smallest move that
+/// satisfies them all, or near it where they disagree.
+fn displacement(moves: impl Iterator<Item = (DVec3, f64)>) -> DVec3 {
+    let moves: Vec<(DVec3, f64)> = moves.collect();
+    let mut x = DVec3::ZERO;
+    for _ in 0..64 {
+        let mut worst: f64 = 0.0;
+        for &(n, d) in &moves {
+            let miss = d - n.dot(x);
+            worst = worst.max(miss.abs());
+            x += n * miss;
+        }
+        if worst <= 1e-15 * (1.0 + x.length()) {
+            break;
+        }
+    }
+    x
+}
+
+/// The pole a horn or spindle torus's faces are laid out about (see
+/// [`Surface::torus_pole`]), on its axis.
+fn pole_point(s: &Surface) -> Option<DVec3> {
+    let (Surface::Torus { frame, minor, .. }, Some((pole, _))) = (s, s.torus_pole()) else { return None };
+    Some(frame.origin + frame.z * (minor * pole.sin()))
+}
+
+/// `s` moved `d` along its natural normal. `reaches_pole` says whether the face on a horn
+/// or spindle torus runs to its pole.
+fn moved(s: &Surface, d: f64, reaches_pole: bool) -> Result<Surface> {
     let positive = |r: f64| {
         if r > tol::LINEAR { Ok(r) } else { refuse("the offset is larger than a curved face's radius") }
     };
@@ -151,9 +176,42 @@ fn moved(s: &Surface, d: f64) -> Result<Surface> {
         Surface::Plane { frame } => Surface::Plane { frame: frame.with_origin(frame.origin + frame.z * d) },
         Surface::Cylinder { frame, radius } => Surface::Cylinder { frame, radius: positive(radius + d)? },
         Surface::Sphere { frame, radius } => Surface::Sphere { frame, radius: positive(radius + d)? },
-        Surface::Torus { .. } if s.is_pinched_torus() => {
-            // Its pole would move off the axis, or the tube would pinch where it did not.
-            return refuse("offsetting a horn or spindle torus (one whose tube reaches its axis)");
+        Surface::Torus { frame, major, minor, v_mid } if s.is_pinched_torus() => {
+            // Every point of the tube is `minor` from the tube's centre circle (the one
+            // `major` from the axis, or across it for the lemon), along the natural normal,
+            // so the face moved `d` lies on the tube `minor + d` about the same circle,
+            // at the same tube angles: the pole stays on the axis and only slides along
+            // it. A face running to its pole moves to the new tube whole only where the
+            // pole is a dent in the side the face moves to, so the moved face's two sides
+            // meet again at the axis: growing the tube of an apple or horn torus (its
+            // pole is a dimple) or shrinking a lemon's (its pole is a point). Moved the
+            // other way the pole would round over into a ball about it, and a horn
+            // torus's shrunken tube would leave the axis, opening a hole: new faces the
+            // offset, which keeps the topology, does not make (#196).
+            if d == 0.0 {
+                return Ok(s.clone());
+            }
+            let minor = positive(minor + d)?;
+            let lemon = major < 0.0;
+            if reaches_pole && lemon == (d > 0.0) {
+                return refuse(
+                    "offsetting a horn or spindle torus face across its pole (the pole would round \
+                     over into a ball, which is not supported yet)",
+                );
+            }
+            if lemon && minor <= -major + tol::LINEAR {
+                return refuse("the offset is larger than the lemon it moves");
+            }
+            if !lemon && major >= minor - tol::LINEAR {
+                // An apple's tube shrunk inside its middle circle leaves the axis: a ring
+                // torus, laid out round the axis with a seam its faces here do not have.
+                return refuse("the offset would shrink the torus's tube off its axis");
+            }
+            // The faces' tube angles stay. Keep the layout's middle inside the new poles,
+            // which move towards it on a shrinking lemon.
+            let c = (-major / minor).clamp(-1.0, 1.0).acos();
+            let v_mid = if v_mid.abs() < c { v_mid } else { 0.5 * c * v_mid.signum() };
+            Surface::Torus { frame, major, minor, v_mid }
         }
         Surface::Torus { frame, major, minor, v_mid } => {
             let minor = positive(minor + d)?;
