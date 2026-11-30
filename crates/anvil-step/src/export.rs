@@ -165,7 +165,13 @@ impl Writer {
                 }
                 Surface::Torus { frame, major, minor, .. } if major < minor => {
                     // A spindle torus: the apple (outer part) for a positive major
-                    // radius, the lemon for a negative one.
+                    // radius, the lemon for a negative one. The face's sense is taken
+                    // against ISO 10303-42's torus normal, cos v (cos u x + sin u y) +
+                    // sin v z, which is the kernel's natural normal on both parts: out
+                    // of the lemon on the lemon. A reader that takes the normal as
+                    // d/du x d/dv instead (OCCT reads this entity as a plain torus) sees
+                    // the opposite on the lemon, where that product carries the
+                    // negative factor major + minor cos v (#196).
                     let a = self.placement(&frame);
                     let outer = if major >= 0.0 { ".T." } else { ".F." };
                     self.ent(format!(

@@ -697,10 +697,27 @@ fn pinched_tori_round_trip_exactly() {
     for (s, outer, v) in cases {
         let text = export::write(std::slice::from_ref(&s), "pinched");
         match outer {
-            Some(o) => assert!(
-                text.contains("DEGENERATE_TOROIDAL_SURFACE('',") && text.contains(&format!("3.,5.,{o})")),
-                "{text}"
-            ),
+            Some(o) => {
+                assert!(
+                    text.contains("DEGENERATE_TOROIDAL_SURFACE('',") && text.contains(&format!("3.,5.,{o})")),
+                    "{text}"
+                );
+                // Every face's sense agrees with ISO's explicit torus normal, which points
+                // out of the solid on the apple and the lemon alike (see export.rs).
+                let lines: Vec<&str> = text.lines().collect();
+                let entity = |id: &str| lines.iter().find(|l| l.starts_with(&format!("{id}="))).copied();
+                let mut pinched = 0;
+                for face in lines.iter().filter(|l| l.contains("=ADVANCED_FACE(")) {
+                    // #n=ADVANCED_FACE('',(bounds),#surface,sense);
+                    let mut parts = face.trim_end_matches(");").rsplit(',');
+                    let (Some(sense), Some(surface)) = (parts.next(), parts.next()) else { panic!("{face}") };
+                    if entity(surface).is_some_and(|l| l.contains("DEGENERATE_TOROIDAL_SURFACE")) {
+                        assert_eq!(sense, ".T.", "{face}");
+                        pinched += 1;
+                    }
+                }
+                assert_eq!(pinched, s.faces.iter().filter(|f| f.surface.is_pinched_torus()).count());
+            }
             None => assert!(text.contains("TOROIDAL_SURFACE('',") && !text.contains("DEGENERATE"), "{text}"),
         }
         let imp = import(&text).expect("import");

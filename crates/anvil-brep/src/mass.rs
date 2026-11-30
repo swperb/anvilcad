@@ -169,7 +169,21 @@ fn face_integral(
             if let crate::geom::Curve::Spline(sp) = &e.curve {
                 let (lo, hi) = (ta.min(tb), ta.max(tb));
                 let room = 1e-9 * (hi - lo);
-                cuts.extend(sp.knots.iter().filter(|k| **k > lo + room && **k < hi - room));
+                // A closed spline's edge may run on past the end of its parameters,
+                // round again: its knots repeat every period.
+                let (d0, d1) = sp.domain();
+                let period = d1 - d0;
+                let laps = if sp.closed && period > 0.0 {
+                    ((lo - d0) / period).floor() as i64..=((hi - d0) / period).floor() as i64
+                } else {
+                    0..=0
+                };
+                for lap in laps {
+                    let shift = lap as f64 * period;
+                    cuts.extend(
+                        sp.knots.iter().map(|k| k + shift).filter(|k| *k > lo + room && *k < hi - room),
+                    );
+                }
                 if tb >= ta {
                     cuts.sort_by(f64::total_cmp)
                 } else {
