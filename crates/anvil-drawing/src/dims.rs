@@ -2,9 +2,11 @@
 //!
 //! Two kinds:
 //!
-//! - **Model dimensions** come from the part: a sketch's driving dimensions and an
-//!   extrude's depth. The drawing stores only which feature and which dimension; the value
-//!   and the geometry are taken from the rebuilt part every time, so they always match it.
+//! - **Model dimensions** come from the part: a sketch's driving dimensions, an extrude's
+//!   depth, a fillet's radius, a chamfer's distance and a revolve's angle. The drawing
+//!   stores only which feature and which dimension; the value and the geometry are taken
+//!   from the rebuilt part every time, so they always match it. Their values can be changed
+//!   from the drawing, which changes the part ([`crate::edit`]).
 //! - **Reference dimensions** are added on a view with the sketch Dimension tool's rules
 //!   ([`anvil_sketch::dimension::infer`]). They store what was picked, as points in model
 //!   space on the view's plane, and are measured again whenever the views update. If what
@@ -17,7 +19,7 @@
 
 use crate::hlr::{Orientation, Path2, ViewAxes, ViewGeometry};
 use crate::layout::{Align, Note, text_width};
-use crate::{ExtrudeDepth, PartData, PlacedSketch};
+use crate::{ExtrudeDepth, FeatureSize, PartData, PlacedSketch};
 use anvil_kernel::{Vec2, Vec3, v2};
 use anvil_sketch::dimension::{self, Pick};
 use anvil_sketch::{Constraint, Geom, Sketch};
@@ -34,6 +36,22 @@ pub enum ModelItem {
     Sketch { constraint: usize, kind: String },
     /// The depth of an extrude.
     Depth,
+    /// The radius of a fillet.
+    Radius,
+    /// The distance of a chamfer.
+    Chamfer,
+    /// The angle of a revolve.
+    Angle,
+}
+
+impl ModelItem {
+    /// True when `self` and `other` name the same dimension of a feature.
+    pub fn same(&self, other: &ModelItem) -> bool {
+        match (self, other) {
+            (ModelItem::Sketch { constraint: c, .. }, ModelItem::Sketch { constraint: d, .. }) => c == d,
+            (a, b) => a == b,
+        }
+    }
 }
 
 /// Something a reference dimension measured, in model space on the view's plane.
@@ -94,15 +112,7 @@ impl Dimension {
     pub fn same_model_item(&self, other: &Dimension) -> bool {
         match (&self.source, &other.source) {
             (DimSource::Model { feature: f, item: a }, DimSource::Model { feature: g, item: b }) => {
-                f == g
-                    && match (a, b) {
-                        (ModelItem::Depth, ModelItem::Depth) => true,
-                        (
-                            ModelItem::Sketch { constraint: c, .. },
-                            ModelItem::Sketch { constraint: d, .. },
-                        ) => c == d,
-                        _ => false,
-                    }
+                f == g && a.same(b)
             }
             _ => false,
         }
@@ -393,6 +403,188 @@ fn resolve_depth(depth: &ExtrudeDepth, offset: DVec2, cx: &ViewContext) -> Optio
     })
 }
 
+/// A fillet's radius, on the first of its round faces a view sees along the axis, where it
+/// shows as an arc.
+fn resolve_fillet(f: &FeatureSize, offset: DVec2, cx: &ViewContext) -> Option<Resolved> {
+    let axes = cx.orientation.axes();
+    for face in f.faces.iter().filter(|x| x.dir.dot(axes.eye).abs() >= 1.0 - 1e-9) {
+        let c = axes.project(face.origin);
+        let tol = 1e-6 * face.radius.max(1.0);
+        let mut angles: Vec<f64> = Vec::new();
+        for p in &face.corners {
+            let v = axes.project(*p) - c;
+            if (v.length() - face.radius).abs() > tol {
+                continue;
+            }
+            let t = v.y.atan2(v.x).rem_euclid(TAU);
+            if !angles.iter().any(|&a| (a - t).abs() < 1e-9 || (a - t).abs() > TAU - 1e-9) {
+                angles.push(t);
+            }
+        }
+        if angles.len() < 2 {
+            continue;
+        }
+        angles.sort_by(f64::total_cmp);
+        // The arc is the circle less its largest gap between corners.
+        let n = angles.len();
+        let (mut gap, mut after) = (angles[0] + TAU - angles[n - 1], 0);
+        for i in 1..n {
+            if angles[i] - angles[i - 1] > gap {
+                gap = angles[i] - angles[i - 1];
+                after = i;
+            }
+        }
+        let (t0, t1) = (angles[after], angles[(after + n - 1) % n]);
+        let at = |t: f64| c + DVec2::new(t.cos(), t.sin()) * face.radius;
+        let mut sk = Sketch::new();
+        let (pc, pa, pb) = (sk.add_point(kv(c)), sk.add_point(kv(at(t0))), sk.add_point(kv(at(t1))));
+        let arc = sk.add_arc(pc, pa, pb);
+        let con = Constraint::Radius { entity: arc, value: f.value };
+        // The feature's own value: the geometry was matched to it above.
+        let value = f.value;
+        let label = stand_off(dv(dimension::anchor(&sk, &con)?), view_centre(cx.geometry), cx.scale);
+        return Some(Resolved {
+            text: format_value(&con, value, false),
+            sketch: sk,
+            constraint: con,
+            label: label + offset,
+            value,
+            dangling: false,
+        });
+    }
+    None
+}
+
+/// A chamfer's distance, on the first of its faces a view sees edge on, as the leg of the
+/// chamfer's line along the view's x or y that is that long.
+fn resolve_chamfer(f: &FeatureSize, offset: DVec2, cx: &ViewContext) -> Option<Resolved> {
+    let axes = cx.orientation.axes();
+    let tol = 1e-6 * f.value.max(1.0);
+    for face in f.faces.iter().filter(|x| x.dir.dot(axes.eye).abs() <= 1e-9) {
+        let pts: Vec<DVec2> = face.corners.iter().map(|p| axes.project(*p)).collect();
+        let mut ends: Option<(f64, DVec2, DVec2)> = None;
+        for (i, &a) in pts.iter().enumerate() {
+            for &b in &pts[i + 1..] {
+                let d = a.distance(b);
+                if ends.is_none_or(|(e, ..)| d > e + 1e-12) {
+                    ends = Some((d, a, b));
+                }
+            }
+        }
+        let Some((_, a, b)) = ends else { continue };
+        let (a, b, horizontal) = if ((b.x - a.x).abs() - f.value).abs() <= tol {
+            if a.x <= b.x { (a, b, true) } else { (b, a, true) }
+        } else if ((b.y - a.y).abs() - f.value).abs() <= tol {
+            if a.y <= b.y { (a, b, false) } else { (b, a, false) }
+        } else {
+            continue;
+        };
+        let mut sk = Sketch::new();
+        let (p, q) = (sk.add_point(kv(a)), sk.add_point(kv(b)));
+        let con = if horizontal {
+            Constraint::HDistance { p, q, value: f.value }
+        } else {
+            Constraint::VDistance { p, q, value: f.value }
+        };
+        // The feature's own value: the geometry was matched to it above.
+        let value = f.value;
+        // The dimension line runs beside the chamfer, a stand-off out from its outer end,
+        // on the side away from the middle of the view.
+        let centre = view_centre(cx.geometry);
+        let across = if horizontal { DVec2::Y } else { DVec2::X };
+        let mid = (a + b) * 0.5;
+        let out = if (mid - centre).dot(across) < 0.0 { -across } else { across };
+        let outer = a.dot(out).max(b.dot(out));
+        let sheet = |mm: f64| mm / cx.scale.max(1e-9);
+        let mut label = mid + out * (outer - mid.dot(out) + sheet(DEFAULT_STANDOFF));
+        // Too short for its value between the arrows: the value goes beyond the extension
+        // line further from the middle of the view.
+        let along = if horizontal { DVec2::X } else { DVec2::Y };
+        if a.distance(b) * cx.scale < 2.0 * ARROW.0 + 2.0 * TEXT_HEIGHT {
+            let side = if (mid - centre).dot(along) < 0.0 { -1.0 } else { 1.0 };
+            label += along * side * (0.5 * a.distance(b) + sheet(ARROW.0 + TEXT_HEIGHT * 0.5));
+        }
+        return Some(Resolved {
+            text: format_value(&con, value, false),
+            sketch: sk,
+            constraint: con,
+            label: label + offset,
+            value,
+            dangling: false,
+        });
+    }
+    None
+}
+
+/// A revolve's angle, in a view that looks along its axis: the angle from the line its
+/// start face shows as to the line its end face shows as.
+fn resolve_revolve(f: &FeatureSize, offset: DVec2, cx: &ViewContext) -> Option<Resolved> {
+    let axes = cx.orientation.axes();
+    let (origin, dir) = f.axis?;
+    if dir.dot(axes.eye).abs() < 1.0 - 1e-9 {
+        return None;
+    }
+    let c = axes.project(origin);
+    let far = |face: &crate::FeatureFace| {
+        face.corners.iter().map(|p| axes.project(*p)).max_by(|a, b| a.distance(c).total_cmp(&b.distance(c)))
+    };
+    let (s, e) = (far(f.faces.first()?)?, far(f.faces.get(1)?)?);
+    if s.distance(c) < 1e-9 || e.distance(c) < 1e-9 {
+        return None;
+    }
+    let mut sk = Sketch::new();
+    let (c1, ps, c2, pe) =
+        (sk.add_point(kv(c)), sk.add_point(kv(s)), sk.add_point(kv(c)), sk.add_point(kv(e)));
+    let (ls, le) = (sk.add_line(c1, ps), sk.add_line(c2, pe));
+    // Counter-clockwise from one face to the other, whichever way round gives the angle.
+    let tol = 1e-6 * f.value.max(1.0);
+    let con = [(ls, le), (le, ls)]
+        .into_iter()
+        .map(|(a, b)| Constraint::RayAngle { a, b, flip_a: false, flip_b: false, degrees: f.value })
+        .find(|con| sk.measure(con).is_some_and(|v| (v - f.value).abs() <= tol))?;
+    // The feature's own value: the geometry was matched to it above.
+    let value = f.value;
+    // The value sits on the middle of the turned sector, a stand-off beyond the part's
+    // outer edge, so the dimension's arc runs round the outside of the part.
+    let Constraint::RayAngle { a: first, .. } = con else { return None };
+    let start = if first == ls { s } else { e } - c;
+    let reach = f
+        .faces
+        .iter()
+        .flat_map(|x| x.corners.iter())
+        .map(|p| axes.project(*p).distance(c))
+        .fold(0.0, f64::max);
+    let mid = start.y.atan2(start.x) + 0.5 * value.to_radians();
+    let label = c + DVec2::new(mid.cos(), mid.sin()) * (reach + DEFAULT_STANDOFF / cx.scale.max(1e-9));
+    Some(Resolved {
+        text: format_value(&con, value, false),
+        sketch: sk,
+        constraint: con,
+        label: label + offset,
+        value,
+        dangling: false,
+    })
+}
+
+/// The expression a model dimension is set by in the part, if it is not a plain number.
+/// Such a dimension is changed by changing its expression in the part.
+pub fn expression(d: &Dimension, part: &PartData) -> Option<String> {
+    let DimSource::Model { feature, item } = &d.source else { return None };
+    let size =
+        |list: &[FeatureSize]| list.iter().find(|x| x.feature == *feature).and_then(|x| x.expression.clone());
+    match item {
+        ModelItem::Sketch { constraint, .. } => {
+            part.sketch(*feature)?.driven.iter().find(|(c, _)| c == constraint).map(|(_, e)| e.clone())
+        }
+        ModelItem::Depth => {
+            part.depths.iter().find(|x| x.feature == *feature).and_then(|x| x.expression.clone())
+        }
+        ModelItem::Radius => size(&part.fillets),
+        ModelItem::Chamfer => size(&part.chamfers),
+        ModelItem::Angle => size(&part.revolves),
+    }
+}
+
 /// The sketch a reference dimension measures on: its picks, in order, as points, lines,
 /// circles and arcs in the view's plane. Returns the sketch and the picks on it.
 pub fn reference_sketch(picks: &[Pick2]) -> (Sketch, Vec<Pick>) {
@@ -514,6 +706,15 @@ pub fn resolve(d: &Dimension, cx: &ViewContext, found: Option<&Pickables>) -> Op
             let depth = cx.part?.depths.iter().find(|x| x.feature == *feature)?;
             resolve_depth(depth, offset, cx)
         }
+        DimSource::Model { feature, item: ModelItem::Radius } => {
+            resolve_fillet(cx.part?.fillets.iter().find(|x| x.feature == *feature)?, offset, cx)
+        }
+        DimSource::Model { feature, item: ModelItem::Chamfer } => {
+            resolve_chamfer(cx.part?.chamfers.iter().find(|x| x.feature == *feature)?, offset, cx)
+        }
+        DimSource::Model { feature, item: ModelItem::Angle } => {
+            resolve_revolve(cx.part?.revolves.iter().find(|x| x.feature == *feature)?, offset, cx)
+        }
         DimSource::Reference { picks, measure, orientation } => {
             resolve_reference(picks, measure, *orientation, offset, cx, found)
         }
@@ -607,6 +808,16 @@ pub fn model_dimensions(
     }
     for depth in &part.depths {
         place(DimSource::Model { feature: depth.feature, item: ModelItem::Depth }, &mut out);
+    }
+    let sizes = [
+        (&part.fillets, ModelItem::Radius),
+        (&part.chamfers, ModelItem::Chamfer),
+        (&part.revolves, ModelItem::Angle),
+    ];
+    for (list, item) in sizes {
+        for f in list {
+            place(DimSource::Model { feature: f.feature, item: item.clone() }, &mut out);
+        }
     }
     out
 }
@@ -838,6 +1049,8 @@ pub struct DimPicture {
     pub text_box: (DVec2, DVec2),
     pub reference: bool,
     pub dangling: bool,
+    /// The value shown, without its sign, prefix or unit.
+    pub value: f64,
 }
 
 /// The parts of segment `a`-`b` outside the box `lo`-`hi`.
@@ -885,6 +1098,26 @@ pub fn picture(id: u32, r: &Resolved, reference: bool, origin: DVec2, s: f64) ->
             lines.push(Path2::Line { a: p, b: q });
         }
     }
+    // A value placed beyond the arrows of a linear dimension: the dimension line runs on
+    // to it, so the value is plainly this dimension's.
+    let tip = |p: Vec2| g.arrows.iter().any(|(t, _)| t.distance(p) < 1e-12);
+    if let Some(&(a, b)) = g.lines.iter().find(|(a, b)| tip(*a) && tip(*b)) {
+        let (a, b) = (m(a), m(b));
+        let d = (b - a).normalize_or_zero();
+        let t = (centre - a).dot(d);
+        let run = if t < 0.0 {
+            Some(a)
+        } else if t > a.distance(b) {
+            Some(b)
+        } else {
+            None
+        };
+        if let Some(end) = run.filter(|_| d != DVec2::ZERO) {
+            for (p, q) in outside_box(end, a + d * t, lo, hi) {
+                lines.push(Path2::Line { a: p, b: q });
+            }
+        }
+    }
     for &(c, rad, a0, sweep) in &g.arcs {
         let arc =
             Path2::Conic { c: m(c), u: DVec2::X * rad * s, v: DVec2::Y * rad * s, t0: a0, t1: a0 + sweep };
@@ -929,6 +1162,7 @@ pub fn picture(id: u32, r: &Resolved, reference: bool, origin: DVec2, s: f64) ->
         text_box: (lo, hi),
         reference,
         dangling: r.dangling,
+        value: r.value.abs(),
     }
 }
 

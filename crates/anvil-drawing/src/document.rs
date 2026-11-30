@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 
 pub const DRAWING_FORMAT: &str = "anvil-drawing";
 /// Version 2 added dimensions, the title block and the configuration shown; version 3
-/// added section and detail views and hole callouts.
-pub const DRAWING_FORMAT_VERSION: u32 = 3;
+/// added section and detail views and hole callouts; version 4 added fillet, chamfer and
+/// revolve model dimensions.
+pub const DRAWING_FORMAT_VERSION: u32 = 4;
 pub const DRAWING_EXT: &str = "anvdrw";
 
 /// What a view is for, which decides its direction and where it sits.
@@ -474,7 +475,7 @@ mod tests {
         d.title_block.fields[0].text = "{Description} ({PartNo})".into();
         let text = d.to_json().expect("json");
         assert!(text.contains("\"format\": \"anvil-drawing\""));
-        assert!(text.contains("\"format_version\": 3"));
+        assert!(text.contains("\"format_version\": 4"));
         assert_eq!(Drawing::from_json(&text).expect("read"), d);
     }
 
@@ -485,7 +486,7 @@ mod tests {
         let text = Drawing::default()
             .to_json()
             .expect("json")
-            .replace("\"format_version\": 3", "\"format_version\": 99");
+            .replace("\"format_version\": 4", "\"format_version\": 99");
         assert!(matches!(Drawing::from_json(&text), Err(DrawingFileError::TooNew(99))));
         assert!(matches!(Drawing::from_json("{"), Err(DrawingFileError::Json(_))));
     }
@@ -500,7 +501,7 @@ mod tests {
         assert_eq!(d.title_block, TitleBlock::standard());
         assert!(d.dimensions.is_empty());
         assert_eq!(d.configuration, None);
-        assert!(d.to_json().expect("json").contains("\"format_version\": 3"));
+        assert!(d.to_json().expect("json").contains("\"format_version\": 4"));
     }
 
     #[test]

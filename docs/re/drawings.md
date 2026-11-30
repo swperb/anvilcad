@@ -12,13 +12,19 @@ third slice (issue #98) adds section views (full and offset) hatched by material
 views and hole callouts; it is specified in "Section views", "Hatching", "Detail views" and
 "Hole callouts". Assembly drawings with a bill of materials and balloons, the rest of #98,
 are specified in "Assembly drawings, BOM tables and balloons" but not yet built (#210).
+The first slice of the dimension refinements (issue #204) lets a model dimension's value be
+changed from the drawing, which changes the part, and adds fillet radii, chamfer distances
+and revolve angles to the model dimensions; it is specified in "Model dimensions" and
+"Changing a model dimension from the drawing".
 
 This specification was written before the implementation, which is in
 `crates/anvil-drawing` (document, projection, layout and PDF) and
 `crates/anvil-app/src/app/drawing.rs` (drawing mode). The second slice is in
 `crates/anvil-drawing/src/dims.rs` (dimensions), `title.rs` (title blocks), `dxf.rs` (DXF)
 and the same app module. The third slice is in `section.rs` (section views and hatching),
-`detail.rs` (detail views) and `callout.rs` (hole callouts).
+`detail.rs` (detail views) and `callout.rs` (hole callouts). The #204 slice is in `dims.rs`
+(the new model dimensions), `edit.rs` (changing a model dimension in the part) and the app
+module.
 
 ## How this was studied
 
@@ -65,6 +71,17 @@ and the same app module. The third slice is in `section.rs` (section views and h
   beyond what the text says. No `calloutformat.txt` or `sldwks.ptn` file (both ship with the
   installed product, S86, S95) was read. Material hatch families come from no SOLIDWORKS
   source; see "Hatching".
+- **Dimension refinements (#204, first slice).** Changing a model dimension from the
+  drawing and the dimensions of fillets, chamfers and revolves were studied the same way
+  on 2026-11-29 (S107 to S110, with S60 to S62 read again), with the same REA version
+  (6.10.1) and submodule pin, following the `reverse-engineer-anything` skill's habit of
+  separating observations, inferences, decisions and unknowns. Pages were found from the
+  links in S62 and by web searches limited to `help.solidworks.com`. The 2025 pages
+  `HIDD_MODIFY_DIMENSION.htm`, `c_Modify_Dialog_Box.htm`, `r_modify_dialog_box.htm`,
+  `t_changing_dimension_values.htm`, `HIDD_DVE_MODIFY.htm`, `c_modify_dimensions.htm`,
+  `HIDD_DYNPARAM_TOOLS_DLG.htm` and `c_Moving_and_Copying_Dimensions.htm` were tried and
+  are missing. As before, no SOLIDWORKS software or file was used and REA's analysis
+  tools were not run, since the only inputs are prose documents.
 - **Standards.** Paper sizes and line widths are not given in the SOLIDWORKS help. They come
   from the published standards ISO 216 (A sizes), ASME Y14.1 (inch sizes) and ISO 128 (line
   types and widths), and are marked as such.
@@ -76,7 +93,7 @@ Base A is `https://help.solidworks.com/2025/English/SolidWorks/sldworks/`. Base 
 `https://help.solidworks.com/2024/English/api/sldworksapi/`; enumeration pages there are
 named `SOLIDWORKS.Interop.swconst~SOLIDWORKS.Interop.swconst.<Enum>.html` and interface
 pages `SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.<Interface>.html`. S1 to S54 were
-read on 2026-11-24 and S60 to S72 on 2026-11-25, in the same way (the second slice also
+read on 2026-11-24, S60 to S72 on 2026-11-25 and S107 to S110 on 2026-11-29, in the same way (the second slice also
 tried `c_dangling_dimensions.htm`, `c_title_blocks.htm`, `c_sheet_formats.htm`,
 `c_dxf_dwg_files.htm`, `HIDD_OPTIONS_DIMS.htm`, `c_marked_for_drawing.htm` and
 `c_custom_properties.htm` under base A; all were missing). D1 is Autodesk's published DXF
@@ -166,6 +183,10 @@ material.
 | S104 | Inserting balloons; balloon styles and sizes | A + `t_inserting_balloons.htm`, `c_Balloon_Styles_and_Sizes.htm` | 2025 |
 | S105 | Auto balloons and the Auto Balloon PropertyManager | A + `c_Auto_Balloons.htm`, `HIDD_DVE_AUTO_BALLOON.htm` | 2025 |
 | S106 | Bill of materials overview and PropertyManager | A + `c_Bill_of_Materials_-_Overview2.htm`, `HIDD_DVE_INSERT_BOM.htm` | 2025 |
+| S107 | Modify Dimension (the Modify dialog box) | A + `t_modify_dimension_dialog_box.htm` (the 2024 page, same text, at `https://help.solidworks.com/2024/English/SolidWorks/sldworks/t_modify_dimension_dialog_box.htm`) | 2025, 2024 |
+| S108 | Dimensions in configurations | A + `r_Dimensions_in_Configurations.htm` | 2025 |
+| S109 | Changing dimensions by configuration | A + `t_changing_dimensions_by_configuration.htm` | 2025 |
+| S110 | Chamfer dimensions | A + `c_chamfer_dimensions.htm` | 2025 |
 | D1 | DXF Reference (Autodesk, AutoCAD 2012 edition) | `https://images.autodesk.com/adsk/files/autocad_2012_pdf_dxf-reference_enu.pdf` | AutoCAD 2012 |
 
 Numbers missing from the table are pages that were read but added nothing used here.
@@ -191,6 +212,8 @@ Numbers missing from the table are pages that were read but added nothing used h
   the title block and the configuration shown (see below). Version 1 files open, with no
   dimensions, the standard title block and the part's saved configuration; a build that
   only knows version 1 refuses a version 2 file instead of dropping its dimensions.
+  Version 3 (third slice) adds section and detail views and hole callouts, and version 4
+  (#204) adds fillet, chamfer and revolve model dimensions, for the same reason.
 - **Decision.** A drawing holds no geometry of its own in this slice: views are projected
   again whenever the drawing is opened. Keeping projected geometry in the file, so a drawing
   can be shown and printed without its part, is left for later (see "Unknown or not
@@ -376,8 +399,18 @@ Numbers missing from the table are pages that were read but added nothing used h
 - **Inferred.** A dimension measured in a plane belongs in a view that looks square onto that
   plane, where it is seen at its true size; a depth belongs in a view that sees the depth
   direction side on.
+- **Observed.** Model Items can also insert the number of instances of a pattern
+  ("Instance/Revolution Counts"), toleranced dimensions, and the profile and location
+  dimensions of Hole Wizard holes (S61).
+- **Unknown.** Which dimension each SOLIDWORKS feature type contributes to Model Items,
+  and how a fillet's radius, a chamfer's size or a revolve's angle is drawn when inserted.
+  The sources say only that feature dimensions are model dimensions (S62, S108: "the
+  dimensions in sketches and in feature definitions"). Chamfers have a separate drawing
+  tool, Chamfer Dimension, which shows forms such as `1 X 45°` or `C1` (S110); whether
+  inserted chamfer dimensions use that form is not said.
 - **Decision.** Model Dimensions (AnvilCAD's name for Model Items, dimensions only) brings
-  in, for the whole part, the dimensions of every sketch and the depth of every extrude:
+  in, for the whole part, the dimensions of every sketch, the depth of every extrude, the
+  radius of every fillet, the distance of every chamfer and the angle of every revolve:
   - a sketch dimension goes to the first orthographic view, in the order front, top, side,
     that looks square onto the sketch's plane; a depth goes to the first such view that
     sees the extrude direction side on (Blind and Mid Plane depths only, since the others
@@ -392,6 +425,28 @@ Numbers missing from the table are pages that were read but added nothing used h
   - placement: a dimension the user moved in the sketch keeps that placement (S61's
     option, always on); one left at its default place is moved 8 sheet millimetres out
     from the view's centre, so its value does not sit on the part's lines;
+  - a fillet's radius (circular fillets only) goes to the first such view that sees one of
+    the round faces the fillet made along its axis, where it shows as an arc, and is drawn
+    as a radius (`R3`) on that arc; it is placed like a sketch dimension;
+  - a chamfer's distance goes to the first such view that sees one of the chamfer's flat
+    faces edge on, where it shows as a line, and is drawn as the leg of that line along
+    the view's x or y that is as long as the distance (a 45° equal-distance chamfer between
+    faces square to the view has both, and the horizontal one is used). It is a plain
+    length, not the `1 X 45°` form of S110, which AnvilCAD may add as a style later. Its
+    dimension line runs a stand-off (8 sheet millimetres) out from the chamfer's outer
+    end; when the leg is too short for arrows and value between its extension lines (less
+    than 13 sheet millimetres), the value goes beyond the extension line further from the
+    view's middle, with the dimension line carried on to it;
+  - a revolve's angle (one direction or mid plane, less than a full turn) goes to the first
+    such view that looks along the revolve's axis, and is drawn as the angle from the line
+    its start face shows as to the line its end face shows as, with its value on the middle
+    of the turned sector a stand-off beyond the part's outer edge, so the arc runs round
+    the outside. A full turn has no start or end face and shows nothing, and a revolve in
+    two directions is left out for now (its two angles need two dimensions);
+  - these sizes are found on the faces the feature made in the finished part (faces carry
+    the id of the feature that made them). A face a later feature removed or merged away
+    cannot carry the dimension; if no face of the feature suits any view, it is not
+    inserted;
   - suppressed and rolled-back features bring nothing.
 - **Decision.** A model dimension stores only the feature and the dimension it is (the
   sketch dimension's index and kind, or "depth") and where its value is placed. Its value
@@ -399,8 +454,65 @@ Numbers missing from the table are pages that were read but added nothing used h
   always shows what the model is. If the dimension is gone from the model (deleted,
   suppressed, or a different kind at that index), it is left out and the left pane counts
   it as no longer in the model; Delete removes it for good.
-- **Decision.** Editing a model dimension's value from the drawing (which S62 says changes
-  the model) is not in this slice. The value is shown; the part is changed in the part.
+- **Decision (all drawing dimensions).** When a linear dimension's value is placed beyond
+  its arrows, the dimension line is carried on to the value, so the value plainly belongs
+  to it.
+
+### Changing a model dimension from the drawing
+
+- **Observed.** Changing an inserted dimension in a drawing changes the model; reference
+  dimensions cannot be changed (S62). A dimension is changed in the Modify dialog, opened by
+  double-clicking it, in a part, sketch, assembly or drawing (S107).
+- **Observed.** The Modify dialog's value box works as a calculator (values and arithmetic
+  symbols) and takes units typed after the value. It has buttons to save the value and
+  close, restore the original value and close, and rebuild with the current value; Enter
+  accepts the value (S107).
+- **Observed.** When the model has more than one configuration, the Modify dialog offers
+  This Configuration (the active one only), All Configurations, Specify Configurations,
+  and, in a derived configuration, Link to Parent Configuration (S107, S108). Equations
+  and global variables offer the same choices (S109).
+- **Observed.** A dimension driven by an equation shows the equation in the Modify dialog
+  (S107).
+- **Unknown.** Which configuration choice the Modify dialog starts on; whether a drawing
+  edits the configuration its view shows or the model's active one; what happens when the
+  new value makes the model fail to rebuild; and how Undo in the drawing treats the
+  model's change. The sources are silent on all four.
+- **Decision.** Selecting a model dimension shows its value in an editable field in the
+  left pane; double-clicking its value on the sheet selects it and puts the cursor in that
+  field (double-clicking anywhere else still fits the sheet). Enter or **Change** applies
+  the value, Escape puts the shown value back. A reference dimension has no field.
+- **Decision.** The field takes a number or arithmetic on numbers (`20+2.5`, `90/4`), with
+  an optional `mm` or `°` after it, in the part's units (millimetres and degrees). It does
+  not take variable names: a dimension is driven by a variable in the part, where the
+  equation can be seen.
+- **Decision.** A dimension set by an expression (a sketch dimension with an equation, or
+  a feature dimension with an expression) shows no field; the pane says which expression
+  sets it and to change it in the part. Overwriting an equation from the drawing would
+  lose design intent without the user seeing it.
+- **Decision.** The value must be more than 0; an angle must be less than 360° (sketch
+  angles) or at most 360° (revolves). The change is worked out on a copy of the part, in
+  the configuration the drawing shows (a drawing shows one configuration, so that is the
+  one the user is looking at). A dimension configured per configuration changes in that
+  configuration only (S107's This Configuration); one that is not configured has one value
+  for every configuration and changes in all of them, as it would in the part. AnvilCAD
+  offers no other choice from the drawing; changing other configurations is done in the
+  part's configuration table.
+- **Decision.** The part is rebuilt with the new value before anything is saved. If a
+  feature that rebuilt before would now fail, or the part would no longer be exact,
+  nothing is changed and the pane and status bar say which feature would fail, why, and
+  what to try, in the feature's own words ("Not changed: Fillet1 would fail with that
+  value: the fillet radius 100 mm does not fit on the faces next to the edge, which allow
+  at most 40 mm. Try a radius under 40 mm.").
+- **Decision.** Otherwise the part file is saved straight away, through a temporary file
+  so a crash never leaves half a part, and the views update; the status bar says what
+  changed ("Changed Fillet1 radius from 6 to 8 and saved block.anvprt"). The drawing has
+  no other copy of the part to hold an unsaved change in, and the part file is what every
+  other drawing and assembly of it reads. The work (rebuilding twice and saving) runs on a
+  background thread, so the window stays responsive; the field shows a spinner meanwhile.
+- **Decision.** The change is one step on the drawing's undo list. Undo writes the part
+  file back exactly as it was and Redo writes the change again, but only while the file is
+  still as the drawing left it: if the part was changed since, in the part or in another
+  program, Undo says so and leaves the file alone, so a later change is never lost.
 
 ### Reference dimensions
 
@@ -722,14 +834,23 @@ Numbers missing from the table are pages that were read but added nothing used h
    `c_scales_in_drawings.htm`, `c_replace_model_drawing_views.htm` and
    `HIDD_SHOW_HIDDEN_EDGES.htm`.
 6. How "the most appropriate view" for a model dimension is chosen (S60, S63), and how
-   dangling reference dimensions behave.
+   dangling reference dimensions behave; which dimension each feature type inserts and how
+   fillet, chamfer and revolve dimensions are drawn; and, when a model dimension is
+   changed from a drawing, which configuration the Modify dialog changes by default,
+   what happens when the model then fails to rebuild, and how the drawing's Undo treats
+   the model (S107 to S109 are silent).
 7. Factory dimension styles (arrow and text sizes, precision) and DXF export defaults.
 8. Section line arrow shapes, label wording and placement defaults (S83, S88); hatch
    patterns per material (S87); the detail scale factor and outline defaults (S92, S93);
    the hole callout format file's default text (S99).
 9. Later slices: assembly drawings with BOM tables and balloons; auxiliary, aligned,
-   partial and broken views and arc offsets; callouts on cut holes; editing model dimensions from the drawing; dimensions of other features (fillet
-   radii, hole sizes, pattern counts, revolve angles); title-block templates saved apart
+   partial and broken views and arc offsets; callouts on cut holes; model dimensions of
+   other features (pattern counts and spacings, which S61 inserts as "Instance/Revolution
+   Counts"; Hole feature sizes, now shown by hole callouts; the angles of a revolve in two
+   directions; the offset of an Offset From Surface end and the depth an Up To end
+   reaches); the chamfer dimension form `1 X 45°` (S110); truly associative reference
+   dimensions; dragging a dimension to another view; dimension options (parentheses,
+   precision, text height); "scale output 1:1" in DXF; title-block templates saved apart
    from a drawing; annotations; several sheets, portrait and custom sizes, moving views by
    hand, shaded views, assemblies, and keeping projected geometry in the drawing so it opens
    without its part.
