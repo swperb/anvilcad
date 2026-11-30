@@ -386,13 +386,28 @@ pub enum MateSide {
 /// A mate from `anvil.mate{...}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MateSpec {
-    /// coincident, concentric, parallel, perpendicular, tangent, distance or angle.
+    /// coincident, concentric, parallel, perpendicular, tangent, distance, angle,
+    /// limit distance, limit angle, width, gear, rack (rack and pinion) or screw.
     pub kind: String,
     pub a: MateSide,
     pub b: MateSide,
+    /// A width mate's second face on each side.
+    pub a2: Option<MateSide>,
+    pub b2: Option<MateSide>,
     /// The distance (mm) or angle (degrees), for those kinds.
     pub value: Option<f64>,
+    /// A limit's range: mm, or degrees.
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    /// A gear mate's two sizes.
+    pub ratio: Option<[f64; 2]>,
+    /// A rack's travel per turn of its pinion (mm).
+    pub travel: Option<f64>,
+    /// A screw's advance per turn (mm).
+    pub pitch: Option<f64>,
     pub flip: bool,
+    /// Gears, racks and screws: the other way.
+    pub reverse: bool,
     /// aligned, anti-aligned or closest (the default).
     pub align: Option<String>,
 }
@@ -1567,18 +1582,44 @@ fn mate_side(t: &Table, key: &str) -> Result<MateSide, String> {
 
 fn read_mate(t: &Table) -> Result<MateSpec, String> {
     let kind: String = t.get("kind").map_err(|_| "anvil.mate: kind = \"coincident\", ...".to_string())?;
-    let value = match t.get::<Value>("value").map_err(lua_err)? {
-        Value::Nil => None,
-        Value::Integer(i) => Some(i as f64),
-        Value::Number(n) => Some(n),
-        _ => return Err("anvil.mate: value is a number".into()),
+    let number = |key: &str| -> Result<Option<f64>, String> {
+        match t.get::<Value>(key).map_err(lua_err)? {
+            Value::Nil => Ok(None),
+            Value::Integer(i) => Ok(Some(i as f64)),
+            Value::Number(n) => Ok(Some(n)),
+            _ => Err(format!("anvil.mate: {key} is a number")),
+        }
+    };
+    let ratio = match t.get::<Option<Table>>("ratio").map_err(lua_err)? {
+        None => None,
+        Some(r) => {
+            let usage = "anvil.mate: ratio = { first gear's size, second gear's size }";
+            let v: Vec<f64> =
+                r.sequence_values::<f64>().collect::<Result<_, _>>().map_err(|_| usage.to_string())?;
+            let [a, b] = v.as_slice() else { return Err(usage.into()) };
+            Some([*a, *b])
+        }
+    };
+    let optional_side = |key: &str| -> Result<Option<MateSide>, String> {
+        match t.get::<Value>(key).map_err(lua_err)? {
+            Value::Nil => Ok(None),
+            _ => mate_side(t, key).map(Some),
+        }
     };
     Ok(MateSpec {
         kind,
         a: mate_side(t, "a")?,
         b: mate_side(t, "b")?,
-        value,
+        a2: optional_side("a2")?,
+        b2: optional_side("b2")?,
+        value: number("value")?,
+        min: number("min")?,
+        max: number("max")?,
+        ratio,
+        travel: number("travel")?,
+        pitch: number("pitch")?,
         flip: t.get::<Option<bool>>("flip").map_err(lua_err)?.unwrap_or(false),
+        reverse: t.get::<Option<bool>>("reverse").map_err(lua_err)?.unwrap_or(false),
         align: t.get::<Option<String>>("align").map_err(lua_err)?,
     })
 }

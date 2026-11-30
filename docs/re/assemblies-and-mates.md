@@ -335,8 +335,10 @@ Pairs with curves, extrusions and non-analytic surfaces are valid in S11 but out
   leaves the tab free to slide along the centre plane and turn about its normal.
 - **Observed (S20).** Distance, angle, limit, width (and others) can be made *driven*:
   they report the value rather than set it.
-- **Decision.** Limit mates, width mates, driven mate dimensions and the other advanced
-  and mechanical mates (S29, `swMateType_e`) are later work.
+- **Decision.** Limit mates, width mates (centred) and the gear, rack and pinion and screw
+  mates are specified under "Limit, width and mechanical mates" below. Driven mate
+  dimensions and the other advanced and mechanical mates (S29, `swMateType_e`) are later
+  work.
 
 ## Solving and status
 
@@ -418,7 +420,7 @@ diagnostics** panel, not a copy of any SOLIDWORKS tool.
     unit quaternion or orthonormal matrix, and a translation, in millimetres; no scale); a
     fixed flag; a suppressed flag.
   - **Mate:** a stable id and name (`Coincident1`); a type; two entity references (one
-    component for lock); an alignment (aligned, anti-aligned; *closest* is resolved to one
+    component for lock; a width mate has up to two on each side, see below); an alignment (aligned, anti-aligned; *closest* is resolved to one
     of these when the mate is created); for distance and angle a value and a flip flag;
     for angle an optional reference axis; for concentric a lock-rotation flag; a
     suppressed flag.
@@ -445,8 +447,8 @@ diagnostics** panel, not a copy of any SOLIDWORKS tool.
 - **Decision.** First: coincident, parallel, perpendicular, concentric (with lock
   rotation), distance, angle and lock, with aligned / anti-aligned and flip, over the
   point, line, plane, cylinder and sphere pairs in the tables above. Then tangent. Cones,
-  circular edges, curves, extrusions and non-analytic surfaces come later, as do limit,
-  width and the mechanical mates.
+  circular edges, curves, extrusions and non-analytic surfaces come later. Limit, width
+  and the gear, rack and pinion and screw mates followed (see below).
 - **Decision.** A mate is offered only for valid pairs (S10). Its value defaults to the
   current measurement (S13, S16), and its alignment and flip default to the ones nearer
   the current positions.
@@ -885,6 +887,150 @@ AnvilCAD's names: a **move drag** and a **turn drag**.
   so they hold exactly, and the steps repeat until the motion stops changing. The answer
   is the place on the path the mates allow that is nearest to what was asked for.
 
+## Limit, width and mechanical mates
+
+What AnvilCAD's limit distance, limit angle, width, gear, rack and pinion and screw mates
+should do. It was written for issue #95 and studied the same way as the rest of this file:
+published help only, retrieved and paraphrased as described under "How this was studied",
+with REA's method of marking each finding (`rea-agents` 6.10.1, the MCP server registered
+for this machine's Claude Code; `third_party/rea` at `3fc0075`). REA's analysis tools were
+not run, because the inputs are prose; no SOLIDWORKS file was read. S29 was read again,
+and S65 to S72 read for the first time, on 2026-11-30. Three API pages returned no content
+and were not used: `ILimitDistanceMateFeatureData` members,
+`IScrewMateFeatureData::DistancePerRevolution` and
+`IWidthMateFeatureData::WidthMateConstraintType`. The help's pictures (the examples on
+the width page and the π symbol on the rack and pinion page) carry no text and were not
+read; the π is inferred from "rack travel per revolution" below.
+
+| # | Topic | URL | Version |
+|---|---|---|---|
+| S65 | Mechanical mates (section index) | A + `c_Mechanical_Mates.htm` | 2025 |
+| S66 | Gear mates | A + `t_Gear_Mates_SWassy.htm` | 2025 |
+| S67 | Rack and pinion mates | A + `t_Rack_and_Pinion_Mates_SWassy.htm` | 2025 |
+| S68 | Screw mate | A + `t_Screw_Mate_SWassy.htm` | 2025 |
+| S69 | `IGearMateFeatureData` members, `GearRatioNumerator` | B + `IGearMateFeatureData_members`, `IGearMateFeatureData~GearRatioNumerator` | 2024 |
+| S70 | `IRackPinionMateFeatureData` members | B + `IRackPinionMateFeatureData_members` | 2024 |
+| S71 | `IScrewMateFeatureData` members | B + `IScrewMateFeatureData_members` | 2024 |
+| S72 | `IWidthMateFeatureData` members | B + `IWidthMateFeatureData_members` | 2024 |
+
+### What the help says
+
+- **Observed (S29).** A limit mate lets components move within a range of a distance or
+  angle mate. The user gives a starting distance or angle, a maximum and a minimum, and
+  flip for a distance. The mate is listed as `LimitDistance<n>` or `LimitAngle<n>`. Design
+  tables take its upper and lower limits as columns of their own.
+- **Observed (S29).** A width mate holds a tab between two faces of a groove. Each side
+  ("width selections" and "tab selections") is two parallel planar faces, two non-parallel
+  planar faces (with or without draft), or one cylindrical face or axis. Its constraint is
+  centred, free (moves freely within the faces), dimension (a distance or angle from one
+  side to the nearer face opposite) or percent. Centred is the only one offered when the
+  two sides are the same width. Once mated the tab can slide along the groove's centre
+  plane and turn about that plane's normal, but not move or tip sideways.
+- **Observed (S72).** The API's width mate has width and tab selections, a constraint
+  type, a distance or percentage from the end, and a flip.
+- **Observed (S65, S66).** A gear mate makes two components turn relative to one another
+  about chosen axes. An axis can be a cylindrical or conical face, an axis or a straight
+  edge. The parts need not be gears. The ratio is filled in from the relative sizes of the
+  picked cylindrical faces or circular edges and can be overridden; Reverse changes which
+  way they turn relative to one another.
+- **Observed (S69).** The API holds the ratio as a numerator and a denominator, both
+  numbers, and a Reverse flag.
+- **Observed (S65, S67).** In a rack and pinion mate, the rack's moving along a line turns
+  the pinion, and the other way round; the parts need no teeth. The rack is a straight
+  edge, sketch line, centreline, axis or cylinder; the pinion a cylindrical face, a
+  circular or arc edge, a sketch circle or arc, an axis or a revolved surface. Each full
+  turn of the pinion moves the rack a distance given either as the pinion's pitch diameter
+  (the distance is that times π, a symbol the page shows as a picture) or directly as the
+  rack travel per revolution, filled in from the picked pinion's diameter and overridable.
+  Reverse changes the direction of their movement relative to one another.
+- **Observed (S70).** The API holds the diameter or travel, which of the two it is, and
+  Reverse.
+- **Observed (S65, S68).** A screw mate makes two components concentric and ties the
+  turning of one to the translation of the other by a pitch: moving one along the axis
+  turns the other, and the other way round. It is given as revolutions per length unit or
+  as distance per revolution, with Reverse.
+- **Observed (S71).** The API holds the revolution type and value, Reverse, and an
+  alignment.
+- **Observed (S66, S67, S68).** None of the three prevents interference or collision.
+- **Unknown.** Whether a gear, rack or screw mate imposes a phase (the teeth's relative
+  position) or only relates motion from where the parts are; which way a gear pair, a rack
+  and a screw go when Reverse is off; what a turn is measured relative to when an axis
+  itself moves; how far a limit lets a component swing through 0 or 180 degrees; whether
+  a limit counts toward the degrees of freedom; how the limit's starting value is used
+  after the mate is made; and whether the width faces must face each other. The help is
+  silent on all of them.
+
+### AnvilCAD decisions
+
+AnvilCAD's names: **Limit distance**, **Limit angle**, **Width**, **Gear**, **Rack and
+pinion** and **Screw**, named `LimitDistance1`, `Width1`, `RackAndPinion1` and so on. They
+sit in the Mate panel's type menu under the headings "Limit and width" and "Mechanical".
+
+- **Decision (limits).** A limit distance is measured as a distance mate measures, between
+  the same entity pairs, with the same flip, and keeps planes and lines parallel as a
+  distance mate does. A limit angle is measured as an angle mate measures. Inside the
+  range the limit does nothing: it neither moves a component nor takes a degree of
+  freedom, so a slider with a limit still shows one freedom. Outside it, solving brings
+  the measurement to the nearer bound. When nothing else allows that, the limit is not
+  satisfied and reported like any mate that cannot hold.
+- **Decision (limits, from Observed S29).** There is no separate starting value: the
+  components stay where they are, which is the start. The Mate panel fills both ends of
+  the range with what the components measure now. Equal ends hold that value. The ends
+  are zero or more (an angle from 0 to 180 degrees) and the minimum is not more than the
+  maximum; the panel says which is wrong.
+- **Decision (limit angle).** The angle is signed about the axis the two directions turn
+  about, as last measured, and followed continuously while solving and dragging. So a door
+  limited to 0–90 degrees stops when it closes, instead of swinging through 0 to the
+  mirror side where an unsigned angle would read the same. Before the directions have
+  been apart (an angle of exactly 0 or 180 when the solve or drag starts) it is unsigned.
+- **Decision (dragging).** A drag that presses a limit against a bound holds the limit
+  there for that step and moves along whatever other freedom is left; one that pulls away
+  lets it go. So a dragged component stops exactly at the bound and follows the pointer
+  again once it comes back inside.
+- **Decision (width, from Observed S29).** Only the centred constraint. Each side is two
+  planar faces of one part, or one cylinder or axis. Two faces give the plane every point
+  of which is as far inside one as inside the other: the mid plane of parallel faces, the
+  bisector of drafted ones. The faces must face each other or face apart (normals within
+  30 degrees of parallel); others, and one face alone, are refused with a reason. The
+  groove's centre plane and the tab's centre plane coincide; a cylinder's axis lies in the
+  other side's centre plane. The faces are picked groove first, then tab: the part picked
+  first is the groove. Free, dimension and percent are later work.
+- **Decision (gear).** Turning the first axis by an angle turns the second by that angle
+  times first size ÷ second size, sizes being pitch diameters or tooth counts (the ratio
+  as two numbers, S69). Not reversed, the two turn opposite ways about axes that point the
+  same way (meshed spur gears); reversed, the same way (an internal gear or a belt). For
+  axes that are not parallel (bevel gears), "the same way" is about each axis as picked.
+  The sizes are filled in from the diameters of picked cylinders or circular edges, and
+  are 1 and 1 for a picked axis or line.
+- **Decision (rack and pinion).** The rack is the first pick: a straight edge, line, axis
+  or cylinder; the pinion the second, anything with an axis. Not reversed, the rack moves
+  the way the pinion's rim moves where it meets the rack, as a real rack and pinion does;
+  reversed, the other way. The travel per turn is filled in as π times the picked
+  pinion's diameter. The rack's travel is measured along its own line, relative to the
+  assembly.
+- **Decision (screw).** The two axes are made concentric (with alignment, as a concentric
+  mate). The second component advances the distance per turn along the first's axis for
+  each turn about it, both relative to the first component. Not reversed it is a
+  right-hand thread (turning counter-clockwise seen from where it advances to, it moves
+  toward the viewer); reversed, left-hand. The distance per turn is filled in from the
+  ISO coarse pitch when a picked diameter is an ISO metric thread size, tap drill or
+  clearance hole from the Hole Wizard's table (`docs/re/hole-wizard.md`), otherwise 1 mm.
+- **Decision (phase, all three).** They relate motion from where the parts are when a
+  solve or a drag starts; they never impose a phase. That is how they are used: turn the
+  gears until the teeth mesh, then mate them. A gear's turn and a rack's travel are
+  relative to the assembly; a screw's are of the second component relative to the first.
+  While dragging, turns are followed step by step, so they can run past half a turn and
+  many turns. One solve that turns a gear by more than half a turn from where it started
+  (an angle mate edited by more than 180 degrees at once) cannot tell which way it went.
+- **Decision (freedom).** A gear or rack and pinion takes one degree of freedom from the
+  pair it joins; a screw takes the four of a concentric mate and one more. Over-defining
+  and conflicts are found and reported as for every other mate: a gear whose second
+  component another mate holds still turns red when the first is driven.
+- **Decision (file).** An assembly that uses any of these mates saves as format version 3;
+  otherwise it saves as the oldest version that holds it, as before. A width mate keeps its
+  second face on each side in `a2` and `b2`. Older builds refuse a version 3 file plainly
+  as too new rather than misread it.
+
 ## Unknown or not covered
 
 1. How `.sldasm` files store components, transforms and mates. Nothing here was learnt
@@ -911,3 +1057,8 @@ AnvilCAD's names: a **move drag** and a **turn drag**.
 11. Dragging: how a free drag splits moving from turning, what a free turn turns about and
     how fast, whether a drag is one undo step, and what is said when a component cannot
     be dragged (see "Dragging components").
+12. Limit, width and mechanical mates: whether gear, rack and screw mates impose a phase,
+    which way each goes without Reverse, what turns are measured against when an axis
+    moves, how limit angles treat 0 and 180 degrees, whether limits count as freedom, and
+    what the width mate's free, dimension and percent constraints measure exactly (see
+    "Limit, width and mechanical mates").

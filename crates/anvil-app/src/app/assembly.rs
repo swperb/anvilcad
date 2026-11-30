@@ -24,9 +24,30 @@ use std::path::{Path, PathBuf};
 /// Face ids at or above this stand for a face of a component in the combined body.
 const COMPONENT_FACE: u32 = 1 << 30;
 
-/// The mate types offered, in menu order.
-pub(super) const MATE_TYPES: &[&str] =
-    &["Coincident", "Concentric", "Parallel", "Perpendicular", "Tangent", "Distance", "Angle", "Lock"];
+/// The mate types offered, in menu order: the standard ones, then those that limit or
+/// centre, then the mechanical ones (see [`MATE_GROUPS`]).
+pub(super) const MATE_TYPES: &[&str] = &[
+    "Coincident",
+    "Concentric",
+    "Parallel",
+    "Perpendicular",
+    "Tangent",
+    "Distance",
+    "Angle",
+    "Lock",
+    "Limit distance",
+    "Limit angle",
+    "Width",
+    "Gear",
+    "Rack and pinion",
+    "Screw",
+];
+
+/// Where each group of [`MATE_TYPES`] starts, and its heading in the menu.
+const MATE_GROUPS: &[(usize, &str)] = &[(0, "Standard"), (8, "Limit and width"), (11, "Mechanical")];
+
+/// A value the Mate panel asks for: its label and unit.
+type Field = (&'static str, &'static str);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AsmSelection {
@@ -44,8 +65,13 @@ pub(super) struct MateTool {
     pub picks: Vec<MateRef>,
     pub alignment: Alignment,
     pub flip: bool,
-    /// The distance (mm) or angle (degrees) as typed.
+    /// The first value as typed: a distance (mm) or angle (degrees), a limit's minimum,
+    /// the first gear's size, or the travel per turn of a rack or screw.
     pub value: String,
+    /// The second value as typed: a limit's maximum, or the second gear's size.
+    pub value2: String,
+    /// Gears, racks and screws: turn the other way.
+    pub reverse: bool,
     /// The mate being edited, when not a new one.
     pub editing: Option<u32>,
 }
@@ -58,21 +84,101 @@ impl MateTool {
             alignment: Alignment::Closest,
             flip: false,
             value: String::new(),
+            value2: String::new(),
+            reverse: false,
             editing: None,
+        }
+    }
+
+    fn type_name(&self) -> &'static str {
+        MATE_TYPES.get(self.kind).copied().unwrap_or("Coincident")
+    }
+
+    /// The values this type asks for, in order: `value`, then `value2`.
+    fn fields(&self) -> &'static [Field] {
+        match self.type_name() {
+            "Distance" => &[("Distance", "mm")],
+            "Angle" => &[("Angle", "deg")],
+            "Limit distance" => &[("Minimum", "mm"), ("Maximum", "mm")],
+            "Limit angle" => &[("Minimum", "deg"), ("Maximum", "deg")],
+            "Gear" => &[("First gear", "size"), ("Second gear", "size")],
+            "Rack and pinion" => &[("Rack travel per turn", "mm")],
+            "Screw" => &[("Distance per turn", "mm")],
+            _ => &[],
+        }
+    }
+
+    fn is_width(&self) -> bool {
+        self.type_name() == "Width"
+    }
+
+    /// Gears and racks relate turns, so which way their entities point does not matter.
+    fn uses_alignment(&self) -> bool {
+        !matches!(self.type_name(), "Gear" | "Rack and pinion" | "Lock")
+    }
+
+    fn uses_flip(&self) -> bool {
+        matches!(self.type_name(), "Distance" | "Limit distance")
+    }
+
+    fn uses_reverse(&self) -> bool {
+        matches!(self.type_name(), "Gear" | "Rack and pinion" | "Screw")
+    }
+
+    /// How many entities this type takes: four for a width mate (two faces each side, or
+    /// one cylinder), two otherwise.
+    fn most_picks(&self) -> usize {
+        if self.is_width() {
+            4
+        } else {
+            2
+        }
+    }
+
+    /// The picks split into the two sides of a mate: for a width mate, the groove's (on
+    /// the component picked first) and the tab's, each one or two entities; otherwise the
+    /// first and second picks.
+    fn sides(&self) -> Result<WidthSides, String> {
+        if !self.is_width() {
+            let [a, b] = self.picks.as_slice() else { return Err("pick two entities".into()) };
+            return Ok(((a.clone(), None), (b.clone(), None)));
+        }
+        let mut groups: Vec<Vec<MateRef>> = Vec::new();
+        for r in &self.picks {
+            match groups.iter_mut().find(|g| g[0].path() == r.path()) {
+                Some(g) => g.push(r.clone()),
+                None => groups.push(vec![r.clone()]),
+            }
+        }
+        let side = |g: &[MateRef]| match g {
+            [a] => Some((a.clone(), None)),
+            [a, b] => Some((a.clone(), Some(b.clone()))),
+            _ => None,
+        };
+        match groups.as_slice() {
+            [g, t] => match (side(g), side(t)) {
+                (Some(g), Some(t)) => Ok((g, t)),
+                _ => Err("pick two faces, or one cylinder, on each part".into()),
+            },
+            _ => Err("pick two faces of the groove on one part, then two faces of the tab on the other (or a cylinder for either)".into()),
         }
     }
 
     /// The mate kind as set up, or an error saying what is missing.
     fn kind(&self, asm: &Assembly) -> Result<MateKind, String> {
-        let value = || -> Result<f64, String> {
-            let v: f64 = self.value.trim().parse().map_err(|_| "type a value".to_string())?;
+        let fields = self.fields();
+        let number = |text: &str, i: usize| -> Result<f64, String> {
+            let name = fields.get(i).map(|f| f.0.to_lowercase()).unwrap_or_else(|| "value".into());
+            let v: f64 = text.trim().parse().map_err(|_| format!("type a number for the {name}"))?;
             if v.is_finite() && v >= 0.0 {
                 Ok(v)
             } else {
-                Err("the value must be zero or more".into())
+                Err(format!("the {name} must be zero or more"))
             }
         };
-        Ok(match MATE_TYPES.get(self.kind).copied().unwrap_or("Coincident") {
+        let value = || number(&self.value, 0);
+        let value2 = || number(&self.value2, 1);
+        let kind = match self.type_name() {
             "Concentric" => MateKind::Concentric,
             "Parallel" => MateKind::Parallel,
             "Perpendicular" => MateKind::Perpendicular,
@@ -84,13 +190,25 @@ impl MateTool {
                 let b = b.component.ok_or("pick a component second")?;
                 asm.lock(a.component, b).ok_or("pick two components")?
             }
+            "Limit distance" => MateKind::LimitDistance { min: value()?, max: value2()?, flip: self.flip },
+            "Limit angle" => MateKind::LimitAngle { min: value()?, max: value2()? },
+            "Width" => MateKind::Width,
+            "Gear" => MateKind::Gear { a: value()?, b: value2()?, reverse: self.reverse },
+            "Rack and pinion" => MateKind::RackPinion { travel: value()?, reverse: self.reverse },
+            "Screw" => MateKind::Screw { pitch: value()?, reverse: self.reverse },
             _ => MateKind::Coincident,
-        })
+        };
+        kind.check_values()?;
+        Ok(kind)
     }
+}
 
-    fn uses_value(&self) -> bool {
-        matches!(MATE_TYPES.get(self.kind), Some(&"Distance") | Some(&"Angle"))
-    }
+/// The two sides of a mate as picked: each an entity, and a width mate's second face.
+type WidthSides = ((MateRef, Option<MateRef>), (MateRef, Option<MateRef>));
+
+/// A number as the Mate panel shows it: up to three decimals, without trailing zeros.
+fn short(v: f64) -> String {
+    format!("{v:.3}").trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// A component inside a subassembly, as the tree lists it.
@@ -381,7 +499,8 @@ impl AsmSession {
                                 _ => false,
                             }
                     };
-                    synthetic(&|c, f| on(&m.a, c, f) || on(&m.b, c, f))
+                    let sides = [Some(&m.a), m.a2.as_ref(), Some(&m.b), m.b2.as_ref()];
+                    synthetic(&|c, f| sides.iter().flatten().any(|r| on(r, c, f)))
                 }
                 None => vec![],
             },
@@ -398,9 +517,17 @@ impl AsmSession {
     pub fn highlighted_edges(&self) -> Vec<[Vec3; 2]> {
         let refs: Vec<MateRef> = match (&self.mate, self.selection) {
             (Some(t), _) => t.picks.clone(),
-            (None, AsmSelection::Mate(id)) => {
-                self.asm.mate(id).map(|m| vec![m.a.clone(), m.b.clone()]).unwrap_or_default()
-            }
+            (None, AsmSelection::Mate(id)) => self
+                .asm
+                .mate(id)
+                .map(|m| {
+                    [Some(&m.a), m.a2.as_ref(), Some(&m.b), m.b2.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
             _ => vec![],
         };
         self.edges
@@ -778,19 +905,26 @@ impl AnvilApp {
         &mut self,
         kind: MateKind,
         alignment: Alignment,
-        a: MateRef,
-        b: MateRef,
+        (a, a2): (MateRef, Option<MateRef>),
+        (b, b2): (MateRef, Option<MateRef>),
     ) -> Result<u32, String> {
         let Some(s) = &mut self.asm else { return Err("no assembly is open".into()) };
         if a.component.is_some() && a.component == b.component {
             return Err("the two sides are on the same component".into());
         }
+        kind.check_values()?;
         let before = s.asm.clone();
         let alignment = match alignment {
-            Alignment::Closest => s.asm.closest_alignment(&mut s.parts, &a, &b),
+            Alignment::Closest if !matches!(kind, MateKind::Gear { .. } | MateKind::RackPinion { .. }) => {
+                s.asm.closest_alignment(&mut s.parts, &a, &b)
+            }
             other => other,
         };
         let id = s.asm.add_mate(kind, alignment, a, b);
+        if let Some(m) = s.asm.mate_mut(id) {
+            m.a2 = a2;
+            m.b2 = b2;
+        }
         self.refresh_assembly();
         let Some(s) = &mut self.asm else { return Err("no assembly is open".into()) };
         let trouble = match s.status.mate(id) {
@@ -826,63 +960,121 @@ impl AnvilApp {
         let Some(s) = &mut self.asm else { return };
         let Some(m) = s.asm.mate(id) else { return };
         let kind = MATE_TYPES.iter().position(|t| *t == m.kind.label()).unwrap_or(0);
-        let (value, flip) = match m.kind {
-            MateKind::Distance { value, flip } => (format!("{value}"), flip),
-            MateKind::Angle { degrees } => (format!("{degrees}"), false),
-            _ => (String::new(), false),
+        let text = |v: f64| format!("{v}");
+        let (value, value2, flip, reverse) = match m.kind {
+            MateKind::Distance { value, flip } => (text(value), String::new(), flip, false),
+            MateKind::Angle { degrees } => (text(degrees), String::new(), false, false),
+            MateKind::LimitDistance { min, max, flip } => (text(min), text(max), flip, false),
+            MateKind::LimitAngle { min, max } => (text(min), text(max), false, false),
+            MateKind::Gear { a, b, reverse } => (text(a), text(b), false, reverse),
+            MateKind::RackPinion { travel, reverse } => (text(travel), String::new(), false, reverse),
+            MateKind::Screw { pitch, reverse } => (text(pitch), String::new(), false, reverse),
+            _ => (String::new(), String::new(), false, false),
         };
+        let picks =
+            [Some(&m.a), m.a2.as_ref(), Some(&m.b), m.b2.as_ref()].into_iter().flatten().cloned().collect();
         s.mate = Some(MateTool {
             kind,
-            picks: vec![m.a.clone(), m.b.clone()],
+            picks,
             alignment: m.alignment,
             flip,
             value,
+            value2,
+            reverse,
             editing: Some(id),
         });
         self.scene_dirty = true;
     }
 
-    /// Adds or drops an entity from the Mate panel's picks. A third pick starts over from it.
+    /// Adds or drops an entity from the Mate panel's picks. A pick past the most the type
+    /// takes (two, or four for a width mate) starts over from it.
     pub(super) fn mate_pick(&mut self, r: MateRef) {
         let Some(s) = &mut self.asm else { return };
         let Some(t) = &mut s.mate else { return };
         if let Some(i) = t.picks.iter().position(|p| *p == r) {
             t.picks.remove(i);
         } else {
-            if t.picks.len() >= 2 {
+            if t.picks.len() >= t.most_picks() {
                 t.picks.clear();
             }
             t.picks.push(r);
         }
-        // A distance or angle starts at what the components measure now.
-        if let ([a, b], true) = (t.picks.as_slice(), t.uses_value() && t.editing.is_none()) {
-            let probe = match MATE_TYPES.get(t.kind) {
-                Some(&"Angle") => MateKind::Angle { degrees: 0.0 },
-                _ => MateKind::Distance { value: 0.0, flip: false },
-            };
-            let alignment = match t.alignment {
-                Alignment::Closest => s.asm.closest_alignment(&mut s.parts, a, b),
-                other => other,
-            };
-            if let Some(v) = s.asm.measure_now(&mut s.parts, &probe, alignment, a, b) {
-                t.value = format!("{:.3}", v.abs()).trim_end_matches('0').trim_end_matches('.').to_string();
-                t.flip = matches!(probe, MateKind::Distance { .. }) && v < 0.0;
-            }
-        }
+        self.mate_defaults();
         self.scene_dirty = true;
+    }
+
+    /// Fills in a new mate's values from the picked entities where the components are
+    /// now: a distance or angle (and both ends of a limit's range) from what they measure,
+    /// gear sizes from the diameters of the picked cylinders or circles, a rack's travel
+    /// per turn from the pinion's (π times its diameter), and a screw's from the ISO
+    /// coarse pitch of a picked diameter that is a metric thread's size, tap drill or
+    /// clearance hole. Values the panel is editing are left alone.
+    fn mate_defaults(&mut self) {
+        let Some(s) = &mut self.asm else { return };
+        let Some(t) = &mut s.mate else { return };
+        let ([a, b], None) = (t.picks.as_slice(), t.editing) else { return };
+        let diameter = |shape: Result<anvil_model::measure::Shape, String>| match shape {
+            Ok(anvil_model::measure::Shape::Cylinder { radius, .. })
+            | Ok(anvil_model::measure::Shape::Circle { radius, .. }) => Some(2.0 * radius),
+            _ => None,
+        };
+        let (da, db) =
+            (diameter(s.asm.ref_shape(&mut s.parts, a)), diameter(s.asm.ref_shape(&mut s.parts, b)));
+        match t.type_name() {
+            name @ ("Distance" | "Angle" | "Limit distance" | "Limit angle") => {
+                let probe = if name.ends_with("angle") || name == "Angle" {
+                    MateKind::Angle { degrees: 0.0 }
+                } else {
+                    MateKind::Distance { value: 0.0, flip: false }
+                };
+                let alignment = match t.alignment {
+                    Alignment::Closest => s.asm.closest_alignment(&mut s.parts, a, b),
+                    other => other,
+                };
+                if let Some(v) = s.asm.measure_now(&mut s.parts, &probe, alignment, a, b) {
+                    t.value = short(v.abs());
+                    t.value2 = t.value.clone();
+                    t.flip = matches!(probe, MateKind::Distance { .. }) && v < 0.0;
+                }
+            }
+            "Gear" => {
+                let (ga, gb) = (da.unwrap_or(1.0), db.unwrap_or(1.0));
+                t.value = short(ga);
+                t.value2 = short(gb);
+            }
+            "Rack and pinion" => {
+                if let Some(d) = db {
+                    t.value = short(std::f64::consts::PI * d);
+                }
+            }
+            "Screw" => {
+                let pitch = [da, db].into_iter().flatten().find_map(|d| {
+                    anvil_model::hole::ISO_METRIC.iter().find_map(|f| {
+                        let sizes = [f.major, f.tap_drill, f.clearance[0], f.clearance[1], f.clearance[2]];
+                        sizes.iter().any(|x| (x - d).abs() < 0.01).then_some(f.pitch)
+                    })
+                });
+                if let Some(p) = pitch {
+                    t.value = short(p);
+                } else if t.value.is_empty() {
+                    t.value = "1".into();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Adds the mate set up in the Mate panel (or applies the edit) and solves.
     pub(super) fn apply_mate(&mut self) -> Result<u32, String> {
         let Some(s) = &mut self.asm else { return Err("no assembly is open".into()) };
         let Some(t) = &s.mate else { return Err("the Mate panel is not open".into()) };
-        let [a, b] = t.picks.as_slice() else { return Err("pick two entities".into()) };
-        let (a, b) = (a.clone(), b.clone());
+        let ((a, a2), (b, b2)) = t.sides()?;
         if a.component.is_some() && a.component == b.component {
             return Err("pick entities on two different components".into());
         }
         let kind = t.kind(&s.asm)?;
         let alignment = match t.alignment {
+            _ if !t.uses_alignment() => Alignment::Closest,
             Alignment::Closest => s.asm.closest_alignment(&mut s.parts, &a, &b),
             other => other,
         };
@@ -893,10 +1085,19 @@ impl AnvilApp {
                     m.alignment = alignment;
                     m.a = a;
                     m.b = b;
+                    m.a2 = a2;
+                    m.b2 = b2;
                 }
                 id
             }
-            None => s.asm.add_mate(kind, alignment, a, b),
+            None => {
+                let id = s.asm.add_mate(kind, alignment, a, b);
+                if let Some(m) = s.asm.mate_mut(id) {
+                    m.a2 = a2;
+                    m.b2 = b2;
+                }
+                id
+            }
         };
         s.mate = None;
         s.selection = AsmSelection::Mate(id);
@@ -1306,36 +1507,82 @@ impl AnvilApp {
         super::panel_title(ui, Icon::Mate, if t.editing.is_some() { "Edit Mate" } else { "Mate" });
         theme::section_label(ui, "Entities to mate");
         if labels.is_empty() {
-            ui.label(RichText::new("Click two faces or edges in the view, or planes in the tree.").weak());
+            let hint = match t.type_name() {
+                "Width" => "Click the two faces of the groove, then the two faces of the tab (or a cylinder for either).",
+                "Rack and pinion" => "Click the rack (a straight edge or axis), then the pinion (a cylinder or circular edge).",
+                "Gear" | "Screw" => "Click a cylinder, circular edge or axis on each part.",
+                _ => "Click two faces or edges in the view, or planes in the tree.",
+            };
+            ui.label(RichText::new(hint).weak());
         }
-        for l in &labels {
-            ui.label(l);
-        }
-        theme::section_label(ui, "Mate type");
-        egui::ComboBox::from_id_salt("mate-type")
-            .selected_text(MATE_TYPES.get(t.kind).copied().unwrap_or("Coincident"))
-            .show_ui(ui, |ui| {
-                for (i, n) in MATE_TYPES.iter().enumerate() {
-                    ui.selectable_value(&mut t.kind, i, *n);
-                }
-            });
-        if t.uses_value() {
-            ui.horizontal(|ui| {
-                let unit = if MATE_TYPES.get(t.kind) == Some(&"Angle") { "deg" } else { "mm" };
-                ui.label("Value");
-                ui.add(egui::TextEdit::singleline(&mut t.value).desired_width(80.0));
-                ui.label(unit);
-            });
-            if MATE_TYPES.get(t.kind) == Some(&"Distance") {
-                ui.checkbox(&mut t.flip, "Flip dimension");
+        let width = t.is_width();
+        let first = t.picks.first().map(|r| r.path());
+        for (l, r) in labels.iter().zip(&t.picks) {
+            if width {
+                let side = if Some(r.path()) == first { "Groove" } else { "Tab" };
+                ui.label(format!("{side}: {l}"));
+            } else {
+                ui.label(l);
             }
         }
-        theme::section_label(ui, "Alignment");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut t.alignment, Alignment::Closest, "Closest");
-            ui.selectable_value(&mut t.alignment, Alignment::Aligned, "Aligned");
-            ui.selectable_value(&mut t.alignment, Alignment::AntiAligned, "Anti-aligned");
-        });
+        theme::section_label(ui, "Mate type");
+        let before = t.kind;
+        // Tall enough for every type and heading without scrolling.
+        egui::ComboBox::from_id_salt("mate-type").selected_text(t.type_name()).height(480.0).show_ui(
+            ui,
+            |ui| {
+                for (i, n) in MATE_TYPES.iter().enumerate() {
+                    if let Some((_, heading)) = MATE_GROUPS.iter().find(|g| g.0 == i) {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        ui.label(RichText::new(*heading).weak().small());
+                    }
+                    ui.selectable_value(&mut t.kind, i, *n);
+                }
+            },
+        );
+        let changed = t.kind != before;
+        for (i, (label, unit)) in t.fields().iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(*label);
+                let text = if i == 0 { &mut t.value } else { &mut t.value2 };
+                ui.add(egui::TextEdit::singleline(text).desired_width(80.0));
+                if *unit != "size" {
+                    ui.label(*unit);
+                }
+            });
+        }
+        match t.type_name() {
+            "Gear" => {
+                ui.label(RichText::new("Pitch diameters or tooth counts. The second gear turns first ÷ second times as far as the first.").weak().small());
+            }
+            "Limit distance" | "Limit angle" => {
+                ui.label(
+                    RichText::new("The parts move freely between the minimum and maximum.").weak().small(),
+                );
+            }
+            _ => {}
+        }
+        if t.uses_flip() {
+            ui.checkbox(&mut t.flip, "Flip dimension");
+        }
+        if t.uses_reverse() {
+            let text = if t.type_name() == "Screw" { "Left-hand thread" } else { "Reverse" };
+            ui.checkbox(&mut t.reverse, text);
+        }
+        if t.uses_alignment() {
+            theme::section_label(ui, "Alignment");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut t.alignment, Alignment::Closest, "Closest");
+                ui.selectable_value(&mut t.alignment, Alignment::Aligned, "Aligned");
+                ui.selectable_value(&mut t.alignment, Alignment::AntiAligned, "Anti-aligned");
+            });
+        }
+        // A change of type keeps the picks it can still use and measures again.
+        if changed && t.picks.len() > t.most_picks() {
+            t.picks.truncate(t.most_picks());
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if theme::primary_button(ui, "OK").clicked() {
@@ -1345,8 +1592,14 @@ impl AnvilApp {
                 cancel = true;
             }
         });
+        if changed {
+            self.mate_defaults();
+            self.scene_dirty = true;
+        }
         if cancel {
-            s.mate = None;
+            if let Some(s) = &mut self.asm {
+                s.mate = None;
+            }
             self.scene_dirty = true;
         } else if apply {
             if let Err(e) = self.apply_mate() {
@@ -1403,7 +1656,14 @@ impl AnvilApp {
                     Some(MateState::Redundant) => "redundant".to_string(),
                     Some(MateState::Invalid(e)) => format!("invalid: {e}"),
                 };
-                json!({ "id": m.id, "name": m.name, "kind": m.kind.label(), "suppressed": m.suppressed, "state": state })
+                json!({
+                    "id": m.id,
+                    "name": m.name,
+                    "kind": m.kind.label(),
+                    "values": serde_json::to_value(m.kind).unwrap_or_default(),
+                    "suppressed": m.suppressed,
+                    "state": state,
+                })
             })
             .collect();
         let errors: Vec<_> = s
@@ -1428,7 +1688,10 @@ impl AnvilApp {
                 "type": MATE_TYPES.get(t.kind),
                 "picks": t.picks.iter().map(|r| s.ref_label(r)).collect::<Vec<_>>(),
                 "value": t.value,
+                "value2": t.value2,
                 "flip": t.flip,
+                "reverse": t.reverse,
+                "fields": t.fields().iter().map(|f| f.0).collect::<Vec<_>>(),
             })),
         }))
     }

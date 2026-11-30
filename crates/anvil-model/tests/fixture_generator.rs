@@ -22,6 +22,8 @@
 //! - `MateRef` gained `inner` with subassemblies (assembly format 2); for older builds,
 //!   drop `inner: Vec::new(),` from its literals and the `nested.anvasm` block, which
 //!   needs `Assembly::set_flexible` and `MateRef::at`.
+//! - Limit, width and mechanical mates came with assembly format 3; for older builds,
+//!   drop the `mechanical.anvasm` block, which needs them and `Assembly::add_width_mate`.
 //!
 //! `rerecord_expected_values` measures committed fixtures again with this build, for a
 //! change that is meant to move rebuilt geometry; the files themselves never change.
@@ -671,6 +673,70 @@ fn generate_fixtures() {
     let status = top.solve(&mut parts);
     assert!(status.ok(), "{status:?}");
     top.save(&path).unwrap();
+    write_expected(&path, &assembly_expected(&path, &build, &build));
+
+    // Assembly format 3: every limit, width and mechanical mate. Two sleeves on one axis
+    // (a screw, with the distance and angle between them limited), and a third centred
+    // across the block (a width), geared to the first and driven as a rack by the second.
+    let sleeve_axis =
+        turned().features.iter().find(|f| matches!(f.kind, FeatureKind::Axis(_))).map(|f| f.id).unwrap();
+    let mut mech = Assembly::new();
+    mech.custom_properties[0].value = "Fixture: limit, width and mechanical mates".into();
+    let block = mech.add_component("prismatic.anvprt", None, Frame::WORLD);
+    let first =
+        mech.add_component("turned.anvprt", None, Frame { origin: v3(0.0, 0.0, 60.0), ..Frame::WORLD });
+    mech.component_mut(first).unwrap().fixed = true;
+    let second =
+        mech.add_component("turned.anvprt", None, Frame { origin: v3(0.0, 50.0, 60.0), ..Frame::WORLD });
+    let third =
+        mech.add_component("turned.anvprt", None, Frame { origin: v3(100.0, 0.0, 6.0), ..Frame::WORLD });
+    let axis = |component: u32| MateRef {
+        inner: Vec::new(),
+        component: c(component),
+        entity: MateEntity::Axis(sleeve_axis),
+    };
+    mech.add_mate(
+        MateKind::Screw { pitch: 2.0, reverse: false },
+        Alignment::Aligned,
+        axis(first),
+        axis(second),
+    );
+    mech.add_mate(
+        MateKind::LimitDistance { min: 40.0, max: 60.0, flip: false },
+        Alignment::Aligned,
+        plane(first, PlaneRef::Top),
+        plane(second, PlaneRef::Top),
+    );
+    mech.add_mate(
+        MateKind::LimitAngle { min: 0.0, max: 90.0 },
+        Alignment::Aligned,
+        plane(first, PlaneRef::Front),
+        plane(second, PlaneRef::Front),
+    );
+    mech.add_width_mate(
+        (
+            face(block, FaceId { feature: block_base, index: FaceId::START_CAP }),
+            Some(face(block, FaceId { feature: block_base, index: FaceId::END_CAP })),
+        ),
+        (axis(third), None),
+    );
+    mech.add_mate(
+        MateKind::Gear { a: 30.0, b: 30.0, reverse: false },
+        Alignment::Closest,
+        axis(first),
+        axis(third),
+    );
+    mech.add_mate(
+        MateKind::RackPinion { travel: 50.0, reverse: true },
+        Alignment::Closest,
+        axis(third),
+        axis(second),
+    );
+    let path = dir.join("mechanical.anvasm");
+    let mut parts = Parts::for_file(&path);
+    let status = mech.solve(&mut parts);
+    assert!(status.ok(), "{status:?}");
+    mech.save(&path).unwrap();
     write_expected(&path, &assembly_expected(&path, &build, &build));
 }
 

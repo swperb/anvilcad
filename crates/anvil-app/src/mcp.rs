@@ -409,16 +409,41 @@ impl Server {
                 self.host(|h| h.bom(&view, None))?
             }
             "add_mate" => {
-                let value = match a.get("value") {
+                let number = |k: &str| -> Result<Option<f64>, String> {
+                    match a.get(k) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => Ok(Some(v.as_f64().ok_or(format!("{k} is a number"))?)),
+                    }
+                };
+                let ratio = match a.get("ratio") {
                     None | Some(Value::Null) => None,
-                    Some(v) => Some(v.as_f64().ok_or("value is a number")?),
+                    Some(v) => {
+                        let n: Option<Vec<f64>> =
+                            v.as_array().and_then(|r| r.iter().map(Value::as_f64).collect());
+                        Some(
+                            n.and_then(|n| <[f64; 2]>::try_from(n).ok())
+                                .ok_or("ratio: [first gear's size, second gear's size]")?,
+                        )
+                    }
+                };
+                let optional_side = |k: &str| match a.get(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(_) => mate_side(a, k).map(Some),
                 };
                 let spec = MateSpec {
                     kind: a.req_str("kind")?.to_string(),
                     a: mate_side(a, "a")?,
                     b: mate_side(a, "b")?,
-                    value,
+                    a2: optional_side("a2")?,
+                    b2: optional_side("b2")?,
+                    value: number("value")?,
+                    min: number("min")?,
+                    max: number("max")?,
+                    ratio,
+                    travel: number("travel")?,
+                    pitch: number("pitch")?,
                     flip: a.bool("flip")?,
+                    reverse: a.bool("reverse")?,
                     align: a.str("align")?.map(str::to_string),
                 };
                 let id = self.host(|h| h.add_mate(&spec))?;
@@ -1166,13 +1191,21 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "add_mate",
         title: "Add mate",
-        description: "Constrain two components: coincident, concentric, parallel, perpendicular, tangent, distance (value in mm) or angle (value in degrees). Each side is a component face picked by a point on it (assembly coordinates) or a standard plane. Solves at once; a mate that cannot hold with the others is refused and nothing changes. Returns the mate id and the assembly, with each component's placement and how well it is defined.",
+        description: "Constrain two components: coincident, concentric, parallel, perpendicular, tangent, distance (value in mm) or angle (value in degrees); limit distance or limit angle (min and max: free to move within the range); width (b, the tab, centred between a, the groove: each side two faces given as a and a2, b and b2, or one cylinder); gear (ratio [first size, second size]: the second turns first/second times as far, the opposite way unless reverse), rack (a is the rack's straight edge or axis, b the pinion; travel mm per turn) or screw (concentric, and b advances pitch mm per turn along a, right-hand unless reverse). Gears, racks and screws relate motion from where the parts are. Each side is a component face picked by a point on it (assembly coordinates) or a standard plane. Solves at once; a mate that cannot hold with the others is refused and nothing changes. Returns the mate id and the assembly, with each component's placement and how well it is defined.",
         properties: r#"{
-            "kind": { "type": "string", "enum": ["coincident", "concentric", "parallel", "perpendicular", "tangent", "distance", "angle"] },
+            "kind": { "type": "string", "enum": ["coincident", "concentric", "parallel", "perpendicular", "tangent", "distance", "angle", "limit distance", "limit angle", "width", "gear", "rack", "screw"] },
             "a": { "type": "object", "description": "{ \"face\": [x, y, z] } (a point on a component's face, in assembly coordinates) or { \"plane\": \"front\" | \"top\" | \"right\", \"component\": <id or name, or leave out for the assembly's own plane> }" },
             "b": { "type": "object", "description": "{ \"face\": [x, y, z] } (a point on a component's face, in assembly coordinates) or { \"plane\": \"front\" | \"top\" | \"right\", \"component\": <id or name, or leave out for the assembly's own plane> }" },
+            "a2": { "type": "object", "description": "Width: the groove's second face, on the same component as a" },
+            "b2": { "type": "object", "description": "Width: the tab's second face, on the same component as b" },
             "value": { "type": "number", "description": "For distance (mm) and angle (degrees)" },
-            "flip": { "type": "boolean", "description": "Distance: put b on the other side of a" },
+            "min": { "type": "number", "description": "Limit distance (mm) or limit angle (degrees): the least" },
+            "max": { "type": "number", "description": "Limit distance (mm) or limit angle (degrees): the most" },
+            "ratio": { "type": "array", "items": { "type": "number" }, "description": "Gear: [first gear's size, second gear's size], pitch diameters or tooth counts" },
+            "travel": { "type": "number", "description": "Rack: mm the rack moves per turn of the pinion (pi times its pitch diameter)" },
+            "pitch": { "type": "number", "description": "Screw: mm advanced per turn" },
+            "reverse": { "type": "boolean", "description": "Gear, rack, screw: the other way (a left-hand thread for a screw)" },
+            "flip": { "type": "boolean", "description": "Distance and limit distance: put b on the other side of a" },
             "align": { "type": "string", "enum": ["aligned", "anti-aligned", "closest"], "description": "Which way the faces face; default closest" }
         }"#,
         required: &["kind", "a", "b"],

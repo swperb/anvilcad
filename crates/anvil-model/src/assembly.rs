@@ -34,7 +34,10 @@ use std::time::SystemTime;
 pub const ASSEMBLY_FORMAT: &str = "anvil-assembly";
 /// The newest assembly format version this build writes and reads. Version 2 added
 /// subassemblies: assembly components, flexible solving and mates inside subassemblies.
-pub const ASSEMBLY_FORMAT_VERSION: u32 = 2;
+/// Version 3 added limit, width, gear, rack and pinion and screw mates.
+pub const ASSEMBLY_FORMAT_VERSION: u32 = 3;
+/// The version that added subassemblies.
+pub const ASSEMBLY_FORMAT_VERSION_SUBASSEMBLIES: u32 = 2;
 /// The version written for an assembly that uses nothing newer, so older builds still
 /// open it.
 pub const ASSEMBLY_FORMAT_VERSION_BASE: u32 = 1;
@@ -159,6 +162,13 @@ pub struct Mate {
     pub alignment: Alignment,
     pub a: MateRef,
     pub b: MateRef,
+    /// A width mate's second face on each side, on the same component as `a` (or `b`):
+    /// the side is the centre plane between the two faces. Without one, that side is a
+    /// cylinder or axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2: Option<MateRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b2: Option<MateRef>,
     #[serde(default)]
     pub suppressed: bool,
 }
@@ -875,6 +885,11 @@ impl Assembly {
         }
     }
 
+    /// True when the assembly uses a mate kind that format version 3 added.
+    pub fn uses_advanced_mates(&self) -> bool {
+        self.mates.iter().any(|m| m.kind.is_advanced() || m.a2.is_some() || m.b2.is_some())
+    }
+
     /// True when the assembly uses anything format version 1 cannot hold.
     pub fn uses_subassemblies(&self) -> bool {
         self.components.iter().any(|c| c.is_assembly() || c.flexible || !c.flex_placements.is_empty())
@@ -884,8 +899,13 @@ impl Assembly {
     /// The assembly as saved, in the oldest format version that holds everything it uses.
     pub fn to_json(&self) -> Result<String, FileError> {
         let mut a = self.clone();
-        a.format_version =
-            if a.uses_subassemblies() { ASSEMBLY_FORMAT_VERSION } else { ASSEMBLY_FORMAT_VERSION_BASE };
+        a.format_version = if a.uses_advanced_mates() {
+            ASSEMBLY_FORMAT_VERSION
+        } else if a.uses_subassemblies() {
+            ASSEMBLY_FORMAT_VERSION_SUBASSEMBLIES
+        } else {
+            ASSEMBLY_FORMAT_VERSION_BASE
+        };
         Ok(serde_json::to_string_pretty(&a)?)
     }
 
@@ -1018,17 +1038,39 @@ impl Assembly {
         Ok(())
     }
 
-    /// Adds a mate named after its kind (`Coincident1`, `Distance2`, ...).
+    /// Adds a mate named after its kind (`Coincident1`, `Distance2`, `LimitAngle1`, ...).
     pub fn add_mate(&mut self, kind: MateKind, alignment: Alignment, a: MateRef, b: MateRef) -> u32 {
         let id = self.take_id();
-        let label = kind.label();
+        let stem = kind.name_stem();
         let n = (1..)
             .find(|n| {
-                let name = format!("{label}{n}");
+                let name = format!("{stem}{n}");
                 !self.mates.iter().any(|m| m.name == name)
             })
             .unwrap_or(1);
-        self.mates.push(Mate { id, name: format!("{label}{n}"), kind, alignment, a, b, suppressed: false });
+        self.mates.push(Mate {
+            id,
+            name: format!("{stem}{n}"),
+            kind,
+            alignment,
+            a,
+            b,
+            a2: None,
+            b2: None,
+            suppressed: false,
+        });
+        id
+    }
+
+    /// Adds a width mate: the tab `b` (two faces, or a cylinder or axis) centred between
+    /// the faces `a` of the groove (two faces, or a cylinder or axis). Each side's second
+    /// face must be on the same component as its first.
+    pub fn add_width_mate(&mut self, a: (MateRef, Option<MateRef>), b: (MateRef, Option<MateRef>)) -> u32 {
+        let id = self.add_mate(MateKind::Width, Alignment::Closest, a.0, b.0);
+        if let Some(m) = self.mate_mut(id) {
+            m.a2 = a.1;
+            m.b2 = b.1;
+        }
         id
     }
 
@@ -1199,7 +1241,19 @@ impl Assembly {
                     };
                     Some(Side { component, shape })
                 };
-                if let (Some(a), Some(b)) = (side(&m.a, parts), side(&m.b, parts)) {
+                let width = |r: &MateRef, r2: &Option<MateRef>, parts: &mut Parts| -> Option<Side> {
+                    let first = side(r, parts)?;
+                    if m.kind != MateKind::Width {
+                        return Some(first);
+                    }
+                    let second = match r2 {
+                        Some(r2) => Some(side(r2, parts).filter(|s| s.component == first.component)?.shape),
+                        None => None,
+                    };
+                    let shape = mates::centre_plane(&first.shape, second.as_ref()).ok()?;
+                    Some(Side { component: first.component, shape })
+                };
+                if let (Some(a), Some(b)) = (width(&m.a, &m.a2, parts), width(&m.b, &m.b2, parts)) {
                     relations.push(Relation { kind: m.kind, alignment: m.alignment, a, b });
                 }
             }
@@ -1233,13 +1287,38 @@ impl Assembly {
                 }
                 Ok(Side { component: Some(i), shape: self.ref_shape(parts, r)? })
             };
-            match (side(&m.a, parts), side(&m.b, parts)) {
-                (Ok(a), Ok(b)) => {
+            // A width mate's side is the centre between its two faces.
+            let width = |r: &MateRef, r2: &Option<MateRef>, parts: &mut Parts| -> Result<Side, String> {
+                let first = side(r, parts)?;
+                if m.kind != MateKind::Width {
+                    return Ok(first);
+                }
+                let second = match r2 {
+                    Some(r2) => {
+                        let s = side(r2, parts)?;
+                        if s.component != first.component || r2.path() != r.path() {
+                            return Err(
+                                "the two faces on one side of a width mate must be on the same part".into()
+                            );
+                        }
+                        Some(s.shape)
+                    }
+                    None => None,
+                };
+                Ok(Side {
+                    component: first.component,
+                    shape: mates::centre_plane(&first.shape, second.as_ref())?,
+                })
+            };
+            let checked = m.kind.check_values().map_err(|e| e.to_string());
+            match (checked, width(&m.a, &m.a2, parts), width(&m.b, &m.b2, parts)) {
+                (Err(e), _, _) => states.push((m.id, MateState::Invalid(e))),
+                (Ok(()), Ok(a), Ok(b)) => {
                     relations.push(Relation { kind: m.kind, alignment: m.alignment, a, b });
                     owners.push(states.len());
                     states.push((m.id, MateState::Satisfied));
                 }
-                (Err(e), _) | (_, Err(e)) => states.push((m.id, MateState::Invalid(e))),
+                (Ok(()), Err(e), _) | (Ok(()), _, Err(e)) => states.push((m.id, MateState::Invalid(e))),
             }
         }
         let flex = flex.into_iter().map(|(i, _, d)| (i, d)).collect();
@@ -2292,8 +2371,8 @@ mod tests {
         let car_at = placed.iter().find(|p| p.path == [s, car]).map(|p| p.placement.origin);
         assert!(car_at.is_some_and(|p| close(p, v3(20.0, 0.0, 5.0))), "{car_at:?}");
         // Too new for this build is refused plainly; version 1 still reads.
-        let newer = text.replace("\"format_version\": 2", "\"format_version\": 3");
-        assert!(matches!(Assembly::from_json(&newer), Err(FileError::TooNew(3))));
+        let newer = text.replace("\"format_version\": 2", "\"format_version\": 4");
+        assert!(matches!(Assembly::from_json(&newer), Err(FileError::TooNew(4))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2388,6 +2467,126 @@ mod tests {
         let nowhere = dir.join("no-such-folder").join("bom.csv");
         let e = save_bom_csv(&nowhere, &rows).expect_err("no folder");
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A block with a reference axis up its corner edge (the z axis), for mechanical
+    /// mates.
+    fn block_with_axis(w: f64) -> (Document, u32) {
+        use crate::refgeom::{AxisFeature, AxisKind};
+        let mut doc = block(w, 10.0, 10.0);
+        let axis = doc.add_feature(FeatureKind::Axis(AxisFeature {
+            kind: AxisKind::TwoPlanes(PlaneRef::Right, PlaneRef::Top),
+            reverse: false,
+        }));
+        (doc, axis)
+    }
+
+    #[test]
+    fn width_and_mechanical_mates_solve_save_as_version_3_and_reopen() {
+        let dir = temp_dir("advanced");
+        let (base_doc, base_axis) = block_with_axis(40.0);
+        let (cube_doc, cube_axis) = block_with_axis(10.0);
+        base_doc.save(&dir.join("base.anvprt")).expect("save");
+        cube_doc.save(&dir.join("cube.anvprt")).expect("save");
+        let file = dir.join("advanced.anvasm");
+        let mut parts = Parts::for_file(&file);
+        let mut asm = Assembly::new();
+        let base = asm.add_component("base.anvprt", None, Frame::WORLD);
+        let cube =
+            asm.add_component("cube.anvprt", None, Frame { origin: v3(3.0, 0.0, 10.0), ..Frame::WORLD });
+        let on = |c: u32, f: FaceId| MateRef {
+            inner: Vec::new(),
+            component: Some(c),
+            entity: MateEntity::Face(f),
+        };
+        let axis =
+            |c: u32, id: u32| MateRef { inner: Vec::new(), component: Some(c), entity: MateEntity::Axis(id) };
+        let (b_left, b_right) =
+            (face(&mut parts, "base.anvprt", -Vec3::X), face(&mut parts, "base.anvprt", Vec3::X));
+        let (c_left, c_right) =
+            (face(&mut parts, "cube.anvprt", -Vec3::X), face(&mut parts, "cube.anvprt", Vec3::X));
+        let (b_top, c_bottom) =
+            (face(&mut parts, "base.anvprt", Vec3::Z), face(&mut parts, "cube.anvprt", -Vec3::Z));
+        let (b_front, c_front) =
+            (face(&mut parts, "base.anvprt", -Vec3::Y), face(&mut parts, "cube.anvprt", -Vec3::Y));
+        // The 10 mm cube centred across the 40 mm base: its left face at x = 15.
+        let width = asm.add_width_mate(
+            (on(base, b_left), Some(on(base, b_right))),
+            (on(cube, c_left), Some(on(cube, c_right))),
+        );
+        asm.add_mate(MateKind::Coincident, Alignment::AntiAligned, on(base, b_top), on(cube, c_bottom));
+        asm.add_mate(
+            MateKind::LimitDistance { min: 2.0, max: 5.0, flip: false },
+            Alignment::Aligned,
+            on(base, b_front),
+            on(cube, c_front),
+        );
+        let status = asm.solve(&mut parts);
+        assert!(status.ok(), "{status:?}");
+        let p = asm.component(cube).map(|c| c.placement.origin).unwrap_or_default();
+        // The front faces have outward normal −y: 2 mm along it, the nearer bound, is y = −2.
+        assert!(close(p, v3(15.0, -2.0, 10.0)), "{p:?}");
+        // On the base it could slide two ways and turn; the width takes the slide across
+        // and the turn, and the range takes nothing: it still slides front to back.
+        assert_eq!(status.component(cube), Some(Definition::UnderDefined(1)));
+        // Every other kind, so all six go through the file. The base is fixed, so the
+        // gear, rack and screw hold the cube still in their own ways, and all hold where it
+        // stands.
+        asm.add_mate(
+            MateKind::LimitAngle { min: 0.0, max: 30.0 },
+            Alignment::Aligned,
+            on(base, b_front),
+            on(cube, c_front),
+        );
+        asm.add_mate(
+            MateKind::Gear { a: 40.0, b: 10.0, reverse: true },
+            Alignment::Closest,
+            axis(base, base_axis),
+            axis(cube, cube_axis),
+        );
+        asm.add_mate(
+            MateKind::Screw { pitch: 1.25, reverse: false },
+            Alignment::Aligned,
+            axis(base, base_axis),
+            axis(cube, cube_axis),
+        );
+        let rack = asm.add_mate(
+            MateKind::RackPinion { travel: 31.4, reverse: false },
+            Alignment::Closest,
+            axis(base, base_axis),
+            axis(cube, cube_axis),
+        );
+        let names: Vec<&str> = asm.mates.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Width1", "Coincident1", "LimitDistance1", "LimitAngle1", "Gear1", "Screw1", "RackAndPinion1"]
+        );
+        asm.save(&file).expect("save");
+        let text = std::fs::read_to_string(&file).expect("read");
+        assert!(
+            text.contains("\"format_version\": 3") && text.contains("\"a2\"") && text.contains("\"Gear\""),
+            "{text}"
+        );
+        let back = Assembly::load(&file).expect("reopen");
+        assert_eq!(back, asm);
+        // Without the new kinds the file stays at version 1, for older builds.
+        let mut plain = back.clone();
+        plain.mates.retain(|m| !m.kind.is_advanced());
+        assert!(plain.to_json().expect("json").contains("\"format_version\": 1"));
+
+        // A bad value, a width face on the other part and a pick the kind cannot take are
+        // each reported on their mate, and the rest still solve.
+        let mut bad = back.clone();
+        bad.mate_mut(rack).expect("rack").kind = MateKind::RackPinion { travel: 0.0, reverse: false };
+        bad.mate_mut(width).expect("width").b2 = Some(on(base, b_right));
+        let status = bad.solve(&mut parts);
+        let invalid = |id: u32| match status.mate(id) {
+            Some(MateState::Invalid(why)) => why.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(invalid(rack), "the rack travel per turn must be greater than zero");
+        assert_eq!(invalid(width), "the two faces on one side of a width mate must be on the same part");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -464,6 +464,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Runs a harness command and returns its result, failing on an error.
+    fn run(h: &mut Headless, cmd: serde_json::Value) -> serde_json::Value {
+        let out = h.command(&cmd);
+        assert!(out.get("error").is_none(), "{cmd}: {out}");
+        out
+    }
+
+    /// Issue #95: gears from a script. Two bored discs, 20 and 40 across, on pins of a
+    /// fixed plate 30 apart, with a gear mate: turning the small one in the view turns the
+    /// large one half as far the other way, and it saves and reopens.
+    #[test]
+    fn lua_gears_turn_together_in_the_view() {
+        let dir = std::env::temp_dir().join(format!("anvil-lua-gear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let d = dir.display().to_string().replace('\\', "/");
+        let mut h = Headless::new();
+        run(
+            &mut h,
+            serde_json::json!({"cmd": "lua", "code": format!(r#"
+            local s = anvil.sketch{{ plane = "top", rects = {{ {{ -20, -20, 60, 20 }} }}, circles = {{ {{ 0, 0, 3 }}, {{ 30, 0, 3 }} }} }}
+            anvil.extrude{{ sketch = s, depth = 10 }}
+            anvil.save("{d}/plate.anvprt")
+            for _, r in ipairs({{ 10, 20 }}) do
+              anvil.new()
+              local g = anvil.sketch{{ plane = "top", circles = {{ {{ 0, 0, r }}, {{ 0, 0, 3 }} }} }}
+              anvil.extrude{{ sketch = g, depth = 5 }}
+              anvil.save("{d}/gear" .. r .. ".anvprt")
+            end
+            anvil.assembly()
+            anvil.insert{{ path = "{d}/plate.anvprt" }}
+            anvil.insert{{ path = "{d}/gear10.anvprt", at = {{ 0, 30, 0 }} }}
+            anvil.insert{{ path = "{d}/gear20.anvprt", at = {{ 30, 60, 0 }} }}
+            -- Each disc's bore on its hole and its bottom on the plate's top (y = 10).
+            anvil.mate{{ kind = "concentric", a = {{ face = {{ 0, 5, -3 }} }}, b = {{ face = {{ 0, 32, -3 }} }} }}
+            anvil.mate{{ kind = "coincident", a = {{ face = {{ 50, 10, 15 }} }}, b = {{ face = {{ 6, 30, 0 }} }} }}
+            anvil.mate{{ kind = "concentric", a = {{ face = {{ 30, 5, -3 }} }}, b = {{ face = {{ 30, 62, -3 }} }} }}
+            anvil.mate{{ kind = "coincident", a = {{ face = {{ 50, 10, 15 }} }}, b = {{ face = {{ 40, 60, 0 }} }} }}
+            anvil.mate{{ kind = "gear", ratio = {{ 20, 40 }}, a = {{ face = {{ 0, 12, -10 }} }}, b = {{ face = {{ 30, 12, -20 }} }} }}
+        "#)}),
+        );
+        let asm = run(&mut h, serde_json::json!({"cmd": "state"}))["state"]["assembly"].clone();
+        let mates = asm["mates"].as_array().cloned().unwrap_or_default();
+        assert_eq!(mates.len(), 5, "{asm}");
+        assert_eq!(mates[4]["name"], "Gear1");
+        assert_eq!(
+            mates[4]["values"],
+            serde_json::json!({ "Gear": { "a": 20.0, "b": 40.0, "reverse": false } })
+        );
+        assert!(mates.iter().all(|m| m["state"] == "satisfied"), "{asm}");
+        assert_eq!(asm["components"][1]["definition"], "under defined (1)");
+        assert_eq!(asm["components"][2]["definition"], "under defined (1)");
+
+        // Turn the small gear with a Shift drag across the view.
+        h.app.fit_pending = true;
+        h.settle();
+        let ids: Vec<u32> =
+            h.app.asm.as_ref().map(|s| s.asm.components.iter().map(|c| c.id).collect()).unwrap_or_default();
+        let turn = |h: &Headless, id: u32| {
+            let f = h.app.asm.as_ref().and_then(|s| s.asm.component(id)).map(|c| c.placement).expect("gear");
+            // About +y: from z toward x.
+            -f.x.z.atan2(f.x.x)
+        };
+        let from = h.app.project(anvil_kernel::v3(7.0, 15.0, 0.0));
+        let to = from + eframe::egui::vec2(80.0, 0.0);
+        let out = h.command(&serde_json::json!({
+            "cmd": "drag", "from": {"x": from.x, "y": from.y}, "to": {"x": to.x, "y": to.y},
+            "steps": 10, "modifiers": ["shift"],
+        }));
+        assert_eq!(out["ok"], true, "{out}");
+        let (a, b) = (turn(&h, ids[1]), turn(&h, ids[2]));
+        assert!(a.abs() > 0.1, "the small gear turned {a} rad");
+        assert!((b + a / 2.0).abs() < 1e-7, "small {a}, large {b}");
+        let s = h.app.asm.as_ref().expect("assembly");
+        assert!(s.status.ok(), "{:?}", s.status);
+
+        // It saves as format 3 and reopens with the gears where they were.
+        run(&mut h, serde_json::json!({"cmd": "lua", "code": format!("anvil.save('{d}/gears.anvasm')")}));
+        let text = std::fs::read_to_string(dir.join("gears.anvasm")).expect("saved");
+        assert!(text.contains("\"format_version\": 3"), "{text}");
+        run(&mut h, serde_json::json!({"cmd": "open", "path": dir.join("gears.anvasm")}));
+        assert!((turn(&h, ids[1]) - a).abs() < 1e-9 && (turn(&h, ids[2]) - b).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #95: a limit distance set in the Mate panel stops a drag at its bound, and
+    /// adding it is one undo step.
+    #[test]
+    fn a_limit_distance_stops_a_drag_at_its_bound() {
+        let (mut h, base, cube, dir) = slider();
+        let undo = undo_depth(&h);
+        h.app.start_mate();
+        if let Some(t) = h.app.asm.as_mut().and_then(|s| s.mate.as_mut()) {
+            t.kind =
+                super::super::assembly::MATE_TYPES.iter().position(|n| *n == "Limit distance").expect("type");
+        }
+        let (ra, rb) = (face(&h, base, -Vec3::Y), face(&h, cube, -Vec3::Y));
+        h.app.mate_pick(ra);
+        h.app.mate_pick(rb);
+        // Both ends of the range start at the gap there is now: the cube's front is 8 mm
+        // behind the base's, on the far side of its outward normal.
+        let t = h.app.asm.as_mut().and_then(|s| s.mate.as_mut()).expect("panel");
+        assert_eq!((t.value.as_str(), t.value2.as_str(), t.flip), ("8", "8", true));
+        t.value = "4".into();
+        t.value2 = "12".into();
+        h.app.apply_mate().expect("mate");
+        h.settle();
+        assert_eq!(undo_depth(&h), undo + 1);
+        let s = h.app.asm.as_ref().expect("assembly");
+        assert!(s.status.ok(), "{:?}", s.status);
+        assert_eq!(s.status.component(cube), Some(anvil_model::mates::Definition::UnderDefined(1)));
+        assert_eq!(s.asm.mates[2].name, "LimitDistance1");
+
+        // Pulled 30 mm along its slide, it stops at the 12 mm end of the range.
+        let from = h.app.project(v3(5.0, 13.0, 20.0));
+        let to = h.app.project(v3(5.0, 43.0, 20.0));
+        h.drag(from, to, PointerButton::Primary, 12);
+        let end = placement(&h, cube);
+        assert!((end.origin - v3(0.0, 12.0, 10.0)).length() < 1e-7, "{:?}", end.origin);
+        // And pushed back past the other end, at 4 mm.
+        let from = h.app.project(v3(5.0, 17.0, 20.0));
+        let to = h.app.project(v3(5.0, -20.0, 20.0));
+        h.drag(from, to, PointerButton::Primary, 12);
+        let end = placement(&h, cube);
+        assert!((end.origin - v3(0.0, 4.0, 10.0)).length() < 1e-7, "{:?}", end.origin);
+        let s = h.app.asm.as_ref().expect("assembly");
+        assert!(s.status.ok(), "{:?}", s.status);
+        // Undoing both drags and the mate leaves the slider as it was.
+        h.key(Key::Z, Modifiers::COMMAND);
+        h.key(Key::Z, Modifiers::COMMAND);
+        h.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(h.app.asm.as_ref().map(|s| s.asm.mates.len()), Some(2));
+        assert!((placement(&h, cube).origin - v3(0.0, 8.0, 10.0)).length() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn escape_puts_a_drag_back_and_fixed_parts_say_why_they_stay() {
         let (mut h, base, cube, dir) = slider();

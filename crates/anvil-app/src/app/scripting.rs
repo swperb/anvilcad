@@ -1459,9 +1459,11 @@ impl Host for AppHost<'_> {
         if !self.app.in_assembly() {
             return Err(format!("{what}: no assembly is open; start one with anvil.assembly()"));
         }
-        let value =
-            || spec.value.ok_or_else(|| format!("{what}: a {} mate needs value = <number>", spec.kind));
-        let kind = match spec.kind.to_ascii_lowercase().as_str() {
+        let need = |v: Option<f64>, key: &str| {
+            v.ok_or_else(|| format!("{what}: a {} mate needs {key} = <number>", spec.kind))
+        };
+        let value = || need(spec.value, "value");
+        let kind = match spec.kind.to_ascii_lowercase().replace(['_', '-'], " ").as_str() {
             "coincident" => MateKind::Coincident,
             "concentric" => MateKind::Concentric,
             "parallel" => MateKind::Parallel,
@@ -1469,12 +1471,34 @@ impl Host for AppHost<'_> {
             "tangent" => MateKind::Tangent,
             "distance" => MateKind::Distance { value: value()?, flip: spec.flip },
             "angle" => MateKind::Angle { degrees: value()? },
+            "limit distance" => {
+                MateKind::LimitDistance { min: need(spec.min, "min")?, max: need(spec.max, "max")?, flip: spec.flip }
+            }
+            "limit angle" => MateKind::LimitAngle { min: need(spec.min, "min")?, max: need(spec.max, "max")? },
+            "width" => MateKind::Width,
+            "gear" => {
+                let [a, b] = spec
+                    .ratio
+                    .ok_or_else(|| format!("{what}: a gear mate needs ratio = {{ first size, second size }}"))?;
+                MateKind::Gear { a, b, reverse: spec.reverse }
+            }
+            "rack" | "rack and pinion" => {
+                MateKind::RackPinion { travel: need(spec.travel, "travel")?, reverse: spec.reverse }
+            }
+            "screw" => MateKind::Screw { pitch: need(spec.pitch, "pitch")?, reverse: spec.reverse },
             other => {
                 return Err(format!(
-                    "{what}: kind \"{other}\" is not coincident, concentric, parallel, perpendicular, tangent, distance or angle"
+                    "{what}: kind \"{other}\" is not coincident, concentric, parallel, perpendicular, tangent, distance, angle, limit distance, limit angle, width, gear, rack or screw"
                 ))
             }
         };
+        kind.check_values().map_err(|e| format!("{what}: {e}"))?;
+        if !matches!(kind, MateKind::Width) && (spec.a2.is_some() || spec.b2.is_some()) {
+            return Err(format!(
+                "{what}: a2 and b2 are a width mate's second faces; a {} mate has none",
+                spec.kind
+            ));
+        }
         let alignment = match spec.align.as_deref().map(str::to_ascii_lowercase).as_deref() {
             None | Some("closest") => Alignment::Closest,
             Some("aligned") => Alignment::Aligned,
@@ -1483,7 +1507,9 @@ impl Host for AppHost<'_> {
         };
         let a = self.mate_ref(&spec.a, what, "a")?;
         let b = self.mate_ref(&spec.b, what, "b")?;
-        self.app.script_mate(kind, alignment, a, b).map_err(|e| format!("{what}: {e}"))
+        let a2 = spec.a2.as_ref().map(|s| self.mate_ref(s, what, "a2")).transpose()?;
+        let b2 = spec.b2.as_ref().map(|s| self.mate_ref(s, what, "b2")).transpose()?;
+        self.app.script_mate(kind, alignment, (a, a2), (b, b2)).map_err(|e| format!("{what}: {e}"))
     }
 
     fn add_plane(&mut self, spec: &PlaneDef) -> Result<u32, String> {
