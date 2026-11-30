@@ -1107,3 +1107,89 @@ fn rim_ellipse(s: &Solid, z: f64) -> Vec<(EdgeId, u32)> {
         .map(|id| (id, 0))
         .collect()
 }
+
+/// #216's plate, built as brep-bench's `fillet/plate-rim-over-a-blended-lug` builds it: the
+/// 80 x 50 plate from z = 0 to 13 with its upright edges rounded to 10, united with a lug
+/// of radius 9 about the upright through (0, 25), and the two concave edges where they
+/// meet rounded to 8. Each of those blends is a piece of the cylinder of radius 8 about
+/// (±15, 33). The union leaves the bottom in coplanar pieces, split along the lug's circle
+/// and the north side.
+fn plate_with_a_blended_lug() -> Solid {
+    let outline = Loop2::new(vec![
+        seg_line((-30., -25.), (30., -25.)),
+        arc_deg((30., -15.), 10., -90., 90.),
+        seg_line((40., -15.), (40., 15.)),
+        arc_deg((30., 15.), 10., 0., 90.),
+        seg_line((30., 25.), (-30., 25.)),
+        arc_deg((-30., 15.), 10., 90., 90.),
+        seg_line((-40., 15.), (-40., -15.)),
+        arc_deg((-30., -15.), 10., 180., 90.),
+    ]);
+    let plate = prism(&[outline], &Frame::world(), 0.0, 13.0);
+    let lug = prism(&[Loop2::new(vec![arc_deg((0., 25.), 9., 0., 360.)])], &Frame::world(), 0.0, 13.0);
+    let mut s = crate::boolean::boolean(&plate, &lug, BoolOp::Union).expect("union").remove(0);
+    for x in [9.0, -9.0] {
+        let e = edge_near(&s, DVec3::new(x, 25., 6.5), 1e-6).expect("concave upright");
+        s = crate::blend::blend_edge(&s, e, Blend::Fillet(8.0), 1, 0).expect("lug blend").remove(0);
+    }
+    s
+}
+
+/// The twelve edges of the plate's bottom rim, in order round it.
+fn lug_plate_rim(s: &Solid) -> Vec<(EdgeId, u32)> {
+    let d = 10.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    // The middle of each blend's arc, half way from straight below (15, 33) to the line
+    // to the lug's axis.
+    let mid = 0.5 * (-0.5 * PI + (-8f64).atan2(-15.));
+    let (sn, c) = mid.sin_cos();
+    [
+        (0., -25.),
+        (40. - d, -25. + d),
+        (40., 0.),
+        (40. - d, 25. - d),
+        (22.5, 25.),
+        (15. + 8. * c, 33. + 8. * sn),
+        (0., 34.),
+        (-15. - 8. * c, 33. + 8. * sn),
+        (-22.5, 25.),
+        (-40. + d, 25. - d),
+        (-40., 0.),
+        (-40. + d, -25. + d),
+    ]
+    .iter()
+    .map(|p| (edge_near(s, DVec3::new(p.0, p.1, 0.), 1e-6).expect("rim edge"), 0))
+    .collect()
+}
+
+#[test]
+fn rim_round_over_a_blended_lug() {
+    // #216: the rim round's contact with the bottom, 2 in from a blend's bottom edge, lies
+    // past the small piece of the bottom next to that edge, on the piece beyond a seam
+    // the union left. The fit check took that for a round wider than the bottom.
+    let s = plate_with_a_blended_lug();
+    let rim = lug_plate_rim(&s);
+    let r = 2.0;
+    let out = crate::blend::blend_chain(&s, &rim, Blend::Fillet(r), 1).expect("rim round");
+    assert_eq!(out.len(), 1);
+    check::validate(&out[0]).expect("valid");
+    // Pappus, as brep-bench gives it: the plan's area A and perimeter P, less the corner
+    // section (1 - pi/4) r^2 swept along the rim at its centroid, d in from the wall,
+    // which shortens the path by 2 pi d over the whole turn.
+    let phi = (15f64 / 8.).atan();
+    let area = 3720. + 100. * PI + 17. * phi;
+    let perimeter = 150. + 20. * PI + 34. * phi;
+    let d = r * (10. - 3. * PI) / (12. - 3. * PI);
+    let want = area * 13. - (1. - PI / 4.) * r * r * (perimeter - 2. * PI * d);
+    assert!((want - 52471.10372229897).abs() < 1e-6, "{want}");
+    let v = mass::exact_properties(&out[0]).expect("volume").volume;
+    assert!((v - want).abs() / want < 1e-8, "{v} vs {want}");
+}
+
+#[test]
+fn rim_round_over_a_blended_lug_too_tall_is_refused() {
+    // A round taller than the plate does not fit on the sides, wherever the bottom runs.
+    let s = plate_with_a_blended_lug();
+    let rim = lug_plate_rim(&s);
+    let err = crate::blend::blend_chain(&s, &rim, Blend::Fillet(14.0), 1).expect_err("too tall");
+    assert!(matches!(err, KernelError::BlendTooLarge { size: 14.0, .. }), "{err:?}");
+}
