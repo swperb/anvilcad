@@ -130,12 +130,14 @@ fn prismatic() -> (Document, u32) {
         distance: val(1.5),
         kind: ChamferKind::EqualDistance,
         tangent_propagation: false,
+        variable: None,
     }));
     doc.add_feature(FeatureKind::Fillet(FilletFeature {
         edges: vec![EdgeRef::new(side(0), side(1)), EdgeRef::new(side(1), side(2))],
         radius: val(4.0),
         profile: FilletProfile::Circular,
         tangent_propagation: false,
+        variable: None,
     }));
 
     // A drilled hole, patterned along x.

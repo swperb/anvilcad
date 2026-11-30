@@ -136,6 +136,7 @@ pub fn sample_part() -> Document {
         radius: Dim::Value(6.0),
         profile: FilletProfile::Circular,
         tangent_propagation: false,
+        variable: None,
     }));
     let rim = EdgeRef::new(FaceId { feature: boss, index: FaceId::END_CAP }, side(boss, 0));
     doc.add_feature(FeatureKind::Fillet(FilletFeature {
@@ -143,6 +144,7 @@ pub fn sample_part() -> Document {
         radius: Dim::Value(1.5),
         profile: FilletProfile::Circular,
         tangent_propagation: false,
+        variable: None,
     }));
     let root = EdgeRef::new(FaceId { feature: base, index: FaceId::END_CAP }, side(boss, 0));
     doc.add_feature(FeatureKind::Fillet(FilletFeature {
@@ -150,6 +152,7 @@ pub fn sample_part() -> Document {
         radius: Dim::Value(3.0),
         profile: FilletProfile::Circular,
         tangent_propagation: false,
+        variable: None,
     }));
     doc
 }

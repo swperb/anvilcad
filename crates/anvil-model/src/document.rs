@@ -732,6 +732,11 @@ pub struct FilletFeature {
     /// saved before there was a choice, so they rebuild as they did).
     #[serde(default)]
     pub tangent_propagation: bool,
+    /// Sizes set at the edges' vertices and points along them, when the size varies
+    /// (`docs/re/variable-size-blends.md`). Absent in parts saved before there was a
+    /// choice, and not written when the size is constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variable: Option<crate::variable_size::VariableSize>,
 }
 
 /// The cross-section of a fillet's round, between where a ball of its radius touches the
@@ -774,6 +779,11 @@ pub struct ChamferFeature {
     /// saved before there was a choice).
     #[serde(default)]
     pub tangent_propagation: bool,
+    /// Sizes set at the edges' vertices and points along them, when the size varies
+    /// (`docs/re/variable-size-blends.md`). Absent in parts saved before there was a
+    /// choice, and not written when the size is constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variable: Option<crate::variable_size::VariableSize>,
 }
 
 /// How a chamfer's bevel is set out from its edges.

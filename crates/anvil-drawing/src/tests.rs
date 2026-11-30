@@ -896,12 +896,14 @@ fn rounded_block() -> (anvil_model::Document, u32, u32, u32) {
         radius: Dim::Value(3.0),
         profile: FilletProfile::Circular,
         tangent_propagation: false,
+        variable: None,
     }));
     let chamfer = doc.add_feature(FeatureKind::Chamfer(ChamferFeature {
         edges: vec![EdgeRef::new(side(2), side(3))],
         distance: Dim::Value(2.0),
         kind: ChamferKind::EqualDistance,
         tangent_propagation: false,
+        variable: None,
     }));
     (doc, base, fillet, chamfer)
 }
