@@ -6,7 +6,8 @@
 //! entity, to a split point) the code says so next to it. Every tool either finishes its
 //! edit or returns an error and leaves the sketch exactly as it was.
 
-use crate::curve::{intersect, intersect_unbounded, Curve2};
+use crate::curve::{intersect_unbounded, Curve2};
+use crate::intersect::{self as isect, Path2};
 use crate::sketch::{Constraint, EntityId, Geom, PointId, Renumbering, Sketch, SketchError, ORIGIN};
 use anvil_kernel::Vec2;
 use std::f64::consts::{PI, TAU};
@@ -113,6 +114,19 @@ fn set_end(g: &mut Geom, old: PointId, new: PointId) {
     }
 }
 
+/// The part of curve `g` from `a` to `b`: an arc of a circle or arc, a partial ellipse of
+/// a whole or partial ellipse (sharing its centre and axis points), otherwise a line.
+/// Trim, Extend and Split never pass a spline (see [`Sketch::path_of`]).
+fn part_of(g: &Geom, a: PointId, b: PointId) -> Geom {
+    match *g {
+        Geom::Circle { c, .. } | Geom::Arc { c, .. } => Geom::Arc { c, a, b },
+        Geom::Ellipse { c, axis1, axis2 } | Geom::EllipseArc { c, axis1, axis2, .. } => {
+            Geom::EllipseArc { c, axis1, axis2, a, b }
+        }
+        _ => Geom::Line { a, b },
+    }
+}
+
 impl Sketch {
     pub(crate) fn check_entities(&self, ids: &[EntityId]) -> Result<(), SketchError> {
         if ids.iter().all(|&e| e < self.entities.len()) {
@@ -142,6 +156,18 @@ impl Sketch {
                 Err(SketchError::Unsupported("this tool does not work on splines yet"))
             }
             Some(_) => Curve2::of(self, e).ok_or(SketchError::Missing),
+        }
+    }
+
+    /// The curve of entity `e` for Trim, Extend and Split, which work on lines, arcs,
+    /// circles and whole or partial ellipses (sketch-entities.md, "Editing tools (#214)").
+    pub(crate) fn path_of(&self, e: EntityId) -> Result<Path2, SketchError> {
+        match self.entities.get(e) {
+            None => Err(SketchError::Missing),
+            Some(en) if en.is_spline() => {
+                Err(SketchError::Unsupported("this tool does not work on splines yet"))
+            }
+            Some(_) => Path2::of(self, e).ok_or(SketchError::Degenerate),
         }
     }
 
@@ -505,37 +531,28 @@ impl Sketch {
     }
 
     /// Where other entities cross entity `e`, as parameters along it (see
-    /// [`Curve2::param`]), leaving out crossings at its own ends.
+    /// [`Path2::param`]), leaving out crossings at its own ends. Every kind of entity
+    /// cuts, splines included.
     fn cuts_on(&self, e: EntityId) -> Result<Vec<Cut>, SketchError> {
-        let ce = self.curve_of(e)?;
-        let (lo, hi) = ce.range();
-        let closed = matches!(ce, Curve2::Circle { .. });
+        let ce = self.path_of(e)?;
+        let ends = ce.ends();
         let mut out: Vec<Cut> = Vec::new();
         for f in 0..self.entities.len() {
             if f == e {
                 continue;
             }
-            let cf = self.curve_of(f)?;
-            let scale = 1.0_f64.max(match cf {
-                Curve2::Line { a, b } => a.length().max(b.length()),
-                Curve2::Circle { c, r } | Curve2::Arc { c, r, .. } => c.length() + r,
-            });
-            for at in intersect(&ce, &cf, 1e-9 * scale) {
-                let t = ce.param(at);
-                let step = match ce {
-                    Curve2::Line { a, b } => 1e-9 * scale / a.distance(b).max(EPS),
-                    Curve2::Circle { r, .. } | Curve2::Arc { r, .. } => 1e-9 * scale / r.max(EPS),
-                };
-                if !closed && (t <= lo + step || t >= hi - step) {
+            let Some(cf) = Path2::of(self, f) else { continue };
+            let tol = 1e-9 * ce.scale().max(cf.scale());
+            for at in isect::intersect(&ce, &cf, tol) {
+                if ends.is_some_and(|(a, b)| a.distance(at) <= tol || b.distance(at) <= tol) {
                     continue;
                 }
-                let shared = ends_of(&self.entities[f].geom).and_then(|(a, b)| {
-                    [a, b].into_iter().find(|&p| self.pos(p).distance(at) <= 1e-9 * scale)
-                });
-                if out.iter().any(|c| c.at.distance(at) <= 1e-9 * scale) {
+                let shared = ends_of(&self.entities[f].geom)
+                    .and_then(|(a, b)| [a, b].into_iter().find(|&p| self.pos(p).distance(at) <= tol));
+                if out.iter().any(|c| c.at.distance(at) <= tol) {
                     continue;
                 }
-                out.push(Cut { t, at, by: f, shared });
+                out.push(Cut { t: ce.param(at), at, by: f, shared });
             }
         }
         out.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -561,6 +578,11 @@ impl Sketch {
     /// parallel and perpendicular for lines; concentric and equal radius for arcs.
     fn copy_piece_relations(&mut self, e: EntityId, piece: EntityId) {
         let line = self.entities[e].is_line();
+        // Pieces of a partial ellipse share its centre and axis points, so they are the
+        // same ellipse already; nothing needs copying.
+        if self.entities[e].is_ellipse() {
+            return;
+        }
         let swap = |x: EntityId| if x == e { piece } else { x };
         let copies: Vec<Constraint> = self
             .constraints
@@ -614,7 +636,7 @@ impl Sketch {
     }
 
     fn trim_inner(&mut self, e: EntityId, pick: Vec2, opts: TrimOptions) -> Result<TrimResult, SketchError> {
-        let ce = self.curve_of(e)?;
+        let ce = self.path_of(e)?;
         let cuts = self.cuts_on(e)?;
         let construction = self.entities[e].construction;
         if cuts.is_empty() {
@@ -631,7 +653,9 @@ impl Sketch {
         let mut cons = Vec::new();
         let mut loose = Vec::new();
         match self.entities[e].geom.clone() {
-            Geom::Circle { c, .. } => {
+            closed @ (Geom::Circle { .. } | Geom::Ellipse { .. }) => {
+                // A circle becomes an arc and a whole ellipse a partial one, running from
+                // the cut after the pick round to the cut before it.
                 if cuts.len() < 2 {
                     return Err(SketchError::NoIntersection);
                 }
@@ -640,9 +664,9 @@ impl Sketch {
                 let lo = cuts.iter().rev().find(|k| k.t < tp).unwrap_or(&cuts[cuts.len() - 1]);
                 let (hi, lo) = (*hi, *lo);
                 let (ph, pl) = (self.cut_point(&hi), self.cut_point(&lo));
-                self.entities[e].geom = Geom::Arc { c, a: ph, b: pl };
+                self.entities[e].geom = part_of(&closed, ph, pl);
                 if opts.keep_as_construction {
-                    let piece = self.add_arc(c, pl, ph);
+                    let piece = self.add_entity(part_of(&closed, pl, ph));
                     self.entities[piece].construction = true;
                     cons.push(piece);
                 }
@@ -651,12 +675,7 @@ impl Sketch {
                 let Some((a, b)) = ends_of(&g) else { return Err(SketchError::Missing) };
                 let lo = cuts.iter().rev().find(|k| k.t < tp).copied();
                 let hi = cuts.iter().find(|k| k.t > tp).copied();
-                let piece = |sk: &mut Sketch, p: PointId, q: PointId| -> EntityId {
-                    match &g {
-                        Geom::Arc { c, .. } => sk.add_arc(*c, p, q),
-                        _ => sk.add_line(p, q),
-                    }
-                };
+                let piece = |sk: &mut Sketch, p: PointId, q: PointId| sk.add_entity(part_of(&g, p, q));
                 match (lo, hi) {
                     (None, None) => return Err(SketchError::NoIntersection),
                     (None, Some(h)) => {
@@ -697,14 +716,31 @@ impl Sketch {
                 }
             }
         }
+        let first = self.drop_self_holds(&kept);
         // Old end points that nothing uses any more go, with their relations.
         loose.retain(|&p| p != ORIGIN && self.entities_using(p).is_empty());
-        let ren = self.remove_points(&loose);
+        let ren = first.then(self.remove_points(&loose));
         Ok(TrimResult {
             kept: kept.iter().filter_map(|&k| ren.entity(k)).collect(),
             construction: cons.iter().filter_map(|&k| ren.entity(k)).collect(),
             renumbering: ren,
         })
+    }
+
+    /// Removes relations that hold an end point of one of `ids` on that same entity, which
+    /// a trim leaves when it cuts an entity back to a point that was held on it (an end
+    /// is on its own entity already). Returns how constraint indices moved.
+    fn drop_self_holds(&mut self, ids: &[EntityId]) -> Renumbering {
+        let ends: Vec<(EntityId, [PointId; 2])> =
+            ids.iter().filter_map(|&e| Some((e, self.entities.get(e)?.ends()?))).collect();
+        let mut ren = Renumbering::identity(self);
+        ren.constraints = self.retain_constraints(|c| match *c {
+            Constraint::PointOnLine { p, line: e } | Constraint::PointOnCircle { p, entity: e } => {
+                !ends.iter().any(|&(f, [a, b])| f == e && (p == a || p == b))
+            }
+            _ => true,
+        });
+        ren
     }
 
     /// Trim away inside or outside (sketch-tools.md, "Trim Entities"): two boundary
@@ -740,15 +776,15 @@ impl Sketch {
             if bounds.contains(&e) {
                 continue;
             }
-            let ce = self.curve_of(e)?;
+            let ce = self.path_of(e)?;
             let Some((a, b)) = ends_of(&self.entities[e].geom) else {
-                return Err(SketchError::Unsupported("only lines and arcs are trimmed this way"));
+                return Err(SketchError::Unsupported("only open curves are trimmed this way"));
             };
             let mut cuts = Vec::new();
             for by in bounds {
-                let cb = self.curve_of(by)?;
-                let scale = 1.0_f64.max(self.pos(a).length().max(self.pos(b).length()));
-                let hits: Vec<Vec2> = intersect_unbounded(&ce, &cb)
+                let cb = Path2::of(self, by).ok_or(SketchError::Degenerate)?;
+                let scale = ce.scale().max(cb.scale());
+                let hits: Vec<Vec2> = isect::intersect_unbounded(&ce, &cb)
                     .into_iter()
                     .filter(|p| ce.contains(*p, 1e-9 * scale))
                     .collect();
@@ -773,10 +809,8 @@ impl Sketch {
             let (pl, ph) = (self.cut_point(&lo), self.cut_point(&hi));
             if inside {
                 set_end(&mut self.entities[e].geom, b, pl);
-                let second = match self.entities[e].geom {
-                    Geom::Arc { c, .. } => self.add_arc(c, ph, b),
-                    _ => self.add_line(ph, b),
-                };
+                let g = self.entities[e].geom.clone();
+                let second = self.add_entity(part_of(&g, ph, b));
                 self.entities[second].construction = self.entities[e].construction;
                 self.copy_piece_relations(e, second);
                 kept.extend([e, second]);
@@ -799,9 +833,9 @@ impl Sketch {
     /// Which end of open entity `e` a pick on the far side of `x` from it moves: the end
     /// beyond `x` as seen from the pick, so the picked part is kept.
     fn moving_end(&self, e: EntityId, pick: Vec2, x: Vec2) -> Result<PointId, SketchError> {
-        let ce = self.curve_of(e)?;
+        let ce = self.path_of(e)?;
         let (a, b) = ends_of(&self.entities[e].geom)
-            .ok_or(SketchError::Unsupported("circles have no ends to move"))?;
+            .ok_or(SketchError::Unsupported("circles and whole ellipses have no ends to move"))?;
         let (tp, tx) = (ce.param(pick), ce.param(x));
         let (_, hi) = ce.range();
         // Past an end, that end moves; otherwise the end on the far side of x from the pick.
@@ -833,8 +867,8 @@ impl Sketch {
         if e1 == e2 {
             return Err(SketchError::Unsupported("pick two different curves"));
         }
-        let (c1, c2) = (self.curve_of(e1)?, self.curve_of(e2)?);
-        let x = intersect_unbounded(&c1, &c2)
+        let (c1, c2) = (self.path_of(e1)?, self.path_of(e2)?);
+        let x = isect::intersect_unbounded(&c1, &c2)
             .into_iter()
             .min_by(|p, q| {
                 (p.distance(pick1) + p.distance(pick2)).total_cmp(&(q.distance(pick1) + q.distance(pick2)))
@@ -859,30 +893,45 @@ impl Sketch {
         Ok((corner, ren))
     }
 
-    /// Extend Entities (sketch-tools.md, "Extend Entities"): lengthens line or arc `e` at
-    /// the end nearer `pick` to the nearest entity in the way. The new end is held on that
-    /// entity, or shares its end point. Returns the moved end point.
+    /// Extend Entities (sketch-tools.md, "Extend Entities"): lengthens line, arc or
+    /// partial ellipse `e` at the end nearer `pick` to the nearest entity in the way, of
+    /// any kind. A partial ellipse extends along its ellipse (sketch-entities.md, "Editing
+    /// tools (#214)"). The new end is held on that entity, or shares its end point. Returns
+    /// the moved end point.
     pub fn extend(&mut self, e: EntityId, pick: Vec2) -> Result<(PointId, Renumbering), SketchError> {
         self.check_entities(&[e])?;
-        let ce = self.curve_of(e)?;
-        let (a, b) =
-            ends_of(&self.entities[e].geom).ok_or(SketchError::Unsupported("a circle cannot be extended"))?;
+        if self.entities[e].is_spline() {
+            return Err(SketchError::Unsupported("a spline cannot be extended"));
+        }
+        let ce = self.path_of(e)?;
+        let (a, b) = ends_of(&self.entities[e].geom)
+            .ok_or(SketchError::Unsupported("a circle or whole ellipse cannot be extended"))?;
         let (_, hi) = ce.range();
         let at_b = ce.param(pick) >= 0.5 * hi;
-        let scale = 1.0_f64.max(self.pos(a).length().max(self.pos(b).length()));
         let mut best: Option<(f64, Vec2, EntityId)> = None;
         for f in 0..self.entities.len() {
             if f == e {
                 continue;
             }
-            let cf = self.curve_of(f)?;
-            for x in intersect_unbounded(&ce, &cf) {
+            let Some(cf) = Path2::of(self, f) else { continue };
+            let scale = ce.scale().max(cf.scale());
+            for x in isect::intersect_unbounded(&ce, &cf) {
                 if !cf.contains(x, 1e-9 * scale) {
                     continue;
                 }
                 // How far past the end the crossing lies, along the curve.
                 let beyond = match ce {
-                    Curve2::Line { a: pa, b: pb } => {
+                    Path2::Ellipse { el, start, sweep, .. } => {
+                        let u = (el.param(x) - start).rem_euclid(TAU);
+                        let d = if at_b { (u - sweep).rem_euclid(TAU) } else { (-u).rem_euclid(TAU) };
+                        if d > TAU - sweep - 1e-12 {
+                            -1.0
+                        } else {
+                            // Along the curve, near enough for choosing the nearest.
+                            d * 0.5 * (el.r1 + el.r2)
+                        }
+                    }
+                    Path2::Simple(Curve2::Line { a: pa, b: pb }) => {
                         let t = ce.param(x);
                         let len = pa.distance(pb);
                         if at_b {
@@ -891,7 +940,7 @@ impl Sketch {
                             -t * len
                         }
                     }
-                    Curve2::Arc { c, r, start, sweep } => {
+                    Path2::Simple(Curve2::Arc { c, r, start, sweep }) => {
                         let ang = (x - c).angle();
                         let d = if at_b {
                             (ang - start - sweep).rem_euclid(TAU)
@@ -904,7 +953,7 @@ impl Sketch {
                             d * r
                         }
                     }
-                    Curve2::Circle { .. } => -1.0,
+                    Path2::Simple(Curve2::Circle { .. }) | Path2::Spline(_) => -1.0,
                 };
                 if beyond > 1e-9 * scale && best.is_none_or(|(d, _, _)| beyond < d) {
                     best = Some((beyond, x, f));
@@ -916,6 +965,7 @@ impl Sketch {
         let p = self.own_end(e, end);
         self.points[p].x = x.x;
         self.points[p].y = x.y;
+        let scale = ce.scale().max(x.length());
         let shared = ends_of(&self.entities[by].geom)
             .and_then(|(fa, fb)| [fa, fb].into_iter().find(|&q| self.pos(q).distance(x) <= 1e-9 * scale));
         match shared {
@@ -932,66 +982,97 @@ impl Sketch {
         }
     }
 
-    /// Split Entities (sketch-tools.md, "Split Entities"): splits line or arc `e` at the
-    /// point nearest `at` into two pieces sharing a new split point. Split lines stay
-    /// `Collinear` and split arcs share their centre and stay `Coradial`, so deleting the
-    /// split point can join them again ([`Sketch::join_at`]). Those relations stand in for
-    /// copying the original's orientation relations to the second piece. Returns the split
-    /// point and the new piece.
+    /// Split Entities (sketch-tools.md, "Split Entities"): splits line, arc or partial
+    /// ellipse `e` at the point nearest `at` into two pieces sharing a new split point.
+    /// Split lines stay `Collinear` and split arcs share their centre and stay `Coradial`,
+    /// so deleting the split point can join them again ([`Sketch::join_at`]). Those
+    /// relations stand in for copying the original's orientation relations to the second
+    /// piece. The pieces of a partial ellipse share its centre and axis points, which keeps
+    /// them on one ellipse without a relation (sketch-entities.md, "Editing tools (#214)").
+    /// Returns the split point and the new piece.
     pub fn split_at(&mut self, e: EntityId, at: Vec2) -> Result<(PointId, EntityId), SketchError> {
         self.check_entities(&[e])?;
-        let ce = self.curve_of(e)?;
+        let ce = self.path_of(e)?;
+        if ce.is_closed() {
+            return Err(SketchError::Unsupported("a circle or whole ellipse needs two split points"));
+        }
         let (lo, hi) = ce.range();
         let t = ce.param(at);
-        let slack = match ce {
-            Curve2::Line { a, b } => 1e-9 / a.distance(b).max(EPS),
-            _ => 1e-9,
-        };
+        // Not at (or past) an end: the split point must leave both pieces a length.
+        let q = ce.at(t);
+        let tol = 1e-9 * ce.scale();
+        let inside =
+            t > lo && t < hi && ce.ends().is_some_and(|(a, b)| q.distance(a) > tol && q.distance(b) > tol);
+        let g = self.entities[e].geom.clone();
+        let (true, Some((_, b))) = (inside, ends_of(&g)) else { return Err(SketchError::Degenerate) };
         let construction = self.entities[e].construction;
-        match self.entities[e].geom {
-            Geom::Line { b, .. } if t > lo + slack && t < hi - slack => {
-                let p = self.add_point(ce.at(t));
-                set_end(&mut self.entities[e].geom, b, p);
-                let piece = self.add_line(p, b);
-                self.entities[piece].construction = construction;
+        let p = self.add_point(q);
+        set_end(&mut self.entities[e].geom, b, p);
+        let piece = self.add_entity(part_of(&g, p, b));
+        self.entities[piece].construction = construction;
+        match g {
+            Geom::Line { .. } => {
                 self.add_constraint(Constraint::Collinear { a: e, b: piece });
-                Ok((p, piece))
             }
-            Geom::Arc { c, b, .. } if t > lo + slack && t < hi - slack => {
-                let p = self.add_point(ce.at(t));
-                set_end(&mut self.entities[e].geom, b, p);
-                let piece = self.add_arc(c, p, b);
-                self.entities[piece].construction = construction;
+            Geom::Arc { .. } => {
                 self.add_constraint(Constraint::Coradial { a: e, b: piece });
-                Ok((p, piece))
             }
-            Geom::Circle { .. } => Err(SketchError::Unsupported("a circle needs two split points")),
-            _ => Err(SketchError::Degenerate),
+            _ => {}
         }
+        Ok((p, piece))
     }
 
     /// Splits circle `e` at the points nearest `p1` and `p2` into two coradial arcs. The
     /// circle's id goes to the arc from the first point counter-clockwise to the second.
+    /// A whole ellipse splits the same way, into two partial ellipses (see
+    /// [`Sketch::split_closed`]).
     pub fn split_circle(
         &mut self,
         e: EntityId,
         p1: Vec2,
         p2: Vec2,
     ) -> Result<(PointId, PointId, EntityId), SketchError> {
+        self.split_closed(e, p1, p2)
+    }
+
+    /// Splits a circle or whole ellipse `e` at the points of it nearest `p1` and `p2`
+    /// (sketch-tools.md, "Split Entities": a closed curve needs two split points). A circle
+    /// becomes two coradial arcs; a whole ellipse two partial ellipses sharing its centre
+    /// and axis points. The entity's id goes to the part from the first point
+    /// counter-clockwise to the second. Returns both split points and the new piece.
+    pub fn split_closed(
+        &mut self,
+        e: EntityId,
+        p1: Vec2,
+        p2: Vec2,
+    ) -> Result<(PointId, PointId, EntityId), SketchError> {
         self.check_entities(&[e])?;
-        let Geom::Circle { c, r } = self.entities[e].geom else {
-            return Err(SketchError::Unsupported("split a line or arc with one point"));
+        let g = self.entities[e].geom.clone();
+        let (q1, q2) = match g {
+            Geom::Circle { c, r } => {
+                let o = self.pos(c);
+                let (u1, u2) = ((p1 - o).normalized(), (p2 - o).normalized());
+                if u1.length() < 0.5 || u2.length() < 0.5 {
+                    return Err(SketchError::Degenerate);
+                }
+                (o + u1 * r, o + u2 * r)
+            }
+            Geom::Ellipse { .. } => {
+                let (el, _, _) = crate::ellipse::of(self, e).ok_or(SketchError::Degenerate)?;
+                (el.at(el.nearest_param(p1, 0.0, TAU)), el.at(el.nearest_param(p2, 0.0, TAU)))
+            }
+            _ => return Err(SketchError::Unsupported("split an open curve with one point")),
         };
-        let o = self.pos(c);
-        let (u1, u2) = ((p1 - o).normalized(), (p2 - o).normalized());
-        if u1.length() < 0.5 || u2.length() < 0.5 || u1.distance(u2) <= 1e-9 {
+        if q1.distance(q2) <= 1e-9 * q1.length().max(1.0) {
             return Err(SketchError::Degenerate);
         }
-        let (a, b) = (self.add_point(o + u1 * r), self.add_point(o + u2 * r));
-        self.entities[e].geom = Geom::Arc { c, a, b };
-        let piece = self.add_arc(c, b, a);
+        let (a, b) = (self.add_point(q1), self.add_point(q2));
+        self.entities[e].geom = part_of(&g, a, b);
+        let piece = self.add_entity(part_of(&g, b, a));
         self.entities[piece].construction = self.entities[e].construction;
-        self.add_constraint(Constraint::Coradial { a: e, b: piece });
+        if matches!(g, Geom::Circle { .. }) {
+            self.add_constraint(Constraint::Coradial { a: e, b: piece });
+        }
         Ok((a, b, piece))
     }
 
@@ -1022,32 +1103,51 @@ impl Sketch {
             (&Geom::Arc { c: c1, a: a1, .. }, &Geom::Arc { c: c2, a: a2, .. }) => {
                 c1 == c2 && (a1 == p) != (a2 == p)
             }
+            // Two pieces of one ellipse: the same centre and axis points, one starting and
+            // the other ending at p.
+            (
+                &Geom::EllipseArc { c: c1, axis1: x1, axis2: y1, a: a1, .. },
+                &Geom::EllipseArc { c: c2, axis1: x2, axis2: y2, a: a2, .. },
+            ) => (c1, x1, y1) == (c2, x2, y2) && (a1 == p) != (a2 == p),
             _ => false,
         };
         (related || fits).then_some((e1, e2))
     }
 
-    /// Deletes split point `p`, joining the two collinear lines or coradial arcs that meet
-    /// there back into one (sketch-tools.md, "Split Entities", Decision). Two arcs whose
-    /// other ends meet become a circle again. Returns the joined entity.
+    /// Deletes split point `p`, joining the two collinear lines, coradial arcs or pieces
+    /// of one ellipse that meet there back into one (sketch-tools.md, "Split Entities",
+    /// Decision). Two arcs whose other ends meet become a circle again, and two partial
+    /// ellipses the whole ellipse. Returns the joined entity.
     pub fn join_at(&mut self, p: PointId) -> Result<(EntityId, Renumbering), SketchError> {
         let (e1, e2) = self
             .join_pair(p)
             .ok_or(SketchError::Unsupported("that point does not join two pieces of one curve"))?;
         let (keep, gone) = match (&self.entities[e1].geom, &self.entities[e2].geom) {
             // The arc that ends at p keeps its start and takes the other's end.
-            (&Geom::Arc { b, .. }, Geom::Arc { .. }) if b == p => (e1, e2),
-            (Geom::Arc { .. }, Geom::Arc { .. }) => (e2, e1),
+            (&Geom::Arc { b, .. }, Geom::Arc { .. })
+            | (&Geom::EllipseArc { b, .. }, Geom::EllipseArc { .. })
+                if b == p =>
+            {
+                (e1, e2)
+            }
+            (Geom::Arc { .. }, Geom::Arc { .. }) | (Geom::EllipseArc { .. }, Geom::EllipseArc { .. }) => {
+                (e2, e1)
+            }
             _ => (e1.min(e2), e1.max(e2)),
         };
         let other_end = |g: &Geom| ends_of(g).map(|(a, b)| if a == p { b } else { a });
         let far = other_end(&self.entities[gone].geom).ok_or(SketchError::Missing)?;
         set_end(&mut self.entities[keep].geom, p, far);
-        if let Geom::Arc { c, a, b } = self.entities[keep].geom {
-            if a == b {
+        match self.entities[keep].geom {
+            Geom::Arc { c, a, b } if a == b => {
                 let r = self.pos(a).distance(self.pos(c));
                 self.entities[keep].geom = Geom::Circle { c, r };
             }
+            // Two partial ellipses whose other ends meet are the whole ellipse again.
+            Geom::EllipseArc { c, axis1, axis2, a, b } if a == b => {
+                self.entities[keep].geom = Geom::Ellipse { c, axis1, axis2 };
+            }
+            _ => {}
         }
         // The split point goes with the second piece, which alone still uses it.
         let ren = self.delete_entities_renumbered(&[gone]);
