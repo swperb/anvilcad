@@ -1,0 +1,27 @@
+{
+  "active_configuration": "Default",
+  "configurations": [
+    {
+      "bbox_max": [
+        15.0,
+        30.0,
+        15.0
+      ],
+      "bbox_min": [
+        -15.0,
+        0.0,
+        -15.0
+      ],
+      "bodies": 1,
+      "faces": 5,
+      "name": "Default",
+      "surface_area": 5598.913784901474,
+      "volume": 14810.17593186828
+    }
+  ],
+  "format": "anvil-part",
+  "format_version": 1,
+  "recorded_by": "522551a (issue #95 branch), cargo test --test fixture_generator generate on macOS",
+  "resaves_unchanged": true,
+  "saved_by": "522551a (issue #95 branch), cargo test --test fixture_generator generate on macOS"
+}

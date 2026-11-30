@@ -1,0 +1,26 @@
+{
+  "components": 4,
+  "format": "anvil-assembly",
+  "format_version": 3,
+  "geometry": {
+    "bbox_max": [
+      115.0,
+      80.0,
+      75.0
+    ],
+    "bbox_min": [
+      -40.0,
+      -25.0,
+      -9.0
+    ],
+    "bodies": 4,
+    "faces": 34,
+    "surface_area": 29284.445630849397,
+    "volume": 88906.9034591252
+  },
+  "mates": 6,
+  "mates_satisfied": true,
+  "recorded_by": "522551a (issue #95 branch), cargo test --test fixture_generator generate on macOS",
+  "resaves_unchanged": true,
+  "saved_by": "522551a (issue #95 branch), cargo test --test fixture_generator generate on macOS"
+}

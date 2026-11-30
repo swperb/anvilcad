@@ -1527,42 +1527,43 @@ impl AnvilApp {
         }
         theme::section_label(ui, "Mate type");
         let before = t.kind;
-        // Tall enough for every type and heading without scrolling.
-        egui::ComboBox::from_id_salt("mate-type").selected_text(t.type_name()).height(480.0).show_ui(
-            ui,
-            |ui| {
-                for (i, n) in MATE_TYPES.iter().enumerate() {
-                    if let Some((_, heading)) = MATE_GROUPS.iter().find(|g| g.0 == i) {
-                        if i > 0 {
-                            ui.separator();
-                        }
-                        ui.label(RichText::new(*heading).weak().small());
+        // Every type in view at once, by group: a menu this long would hide the last ones.
+        // Tight rows keep the panel's buttons on screen in a small window.
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().button_padding.y = 2.0;
+            for (g, (first, heading)) in MATE_GROUPS.iter().enumerate() {
+                let end = MATE_GROUPS.get(g + 1).map(|n| n.0).unwrap_or(MATE_TYPES.len());
+                ui.label(RichText::new(*heading).weak().small());
+                ui.horizontal_wrapped(|ui| {
+                    for (i, n) in MATE_TYPES.iter().enumerate().take(end).skip(*first) {
+                        ui.selectable_value(&mut t.kind, i, *n);
                     }
-                    ui.selectable_value(&mut t.kind, i, *n);
-                }
-            },
-        );
+                });
+            }
+        });
+        ui.add_space(4.0);
         let changed = t.kind != before;
-        for (i, (label, unit)) in t.fields().iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(*label);
-                let text = if i == 0 { &mut t.value } else { &mut t.value2 };
-                ui.add(egui::TextEdit::singleline(text).desired_width(80.0));
-                if *unit != "size" {
-                    ui.label(*unit);
+        let hint = match t.type_name() {
+            "Gear" => Some("Pitch diameters or tooth counts. The second gear turns first ÷ second times as far as the first."),
+            "Limit distance" | "Limit angle" => Some("The parts move freely between the minimum and the maximum."),
+            "Rack and pinion" => Some("π times the pinion's pitch diameter."),
+            "Screw" => Some("How far one part moves along the axis for each turn of the other: the thread's pitch."),
+            _ => None,
+        };
+        if !t.fields().is_empty() {
+            egui::Grid::new("mate-values").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
+                for (i, (label, unit)) in t.fields().iter().enumerate() {
+                    ui.label(*label);
+                    let text = if i == 0 { &mut t.value } else { &mut t.value2 };
+                    let field = ui.add(egui::TextEdit::singleline(text).desired_width(80.0));
+                    if let Some(h) = hint {
+                        field.on_hover_text(h);
+                    }
+                    ui.label(if *unit == "size" { "" } else { *unit });
+                    ui.end_row();
                 }
             });
-        }
-        match t.type_name() {
-            "Gear" => {
-                ui.label(RichText::new("Pitch diameters or tooth counts. The second gear turns first ÷ second times as far as the first.").weak().small());
-            }
-            "Limit distance" | "Limit angle" => {
-                ui.label(
-                    RichText::new("The parts move freely between the minimum and maximum.").weak().small(),
-                );
-            }
-            _ => {}
         }
         if t.uses_flip() {
             ui.checkbox(&mut t.flip, "Flip dimension");
