@@ -868,3 +868,292 @@ fn every_hole_type_reads_from_the_part() {
     assert_eq!(tap[1], "M6x1 X 10 DEEP", "{tap:?}");
     assert_eq!(tap[0], "\u{d8}5 X 12 DEEP", "{tap:?}");
 }
+
+/// A 40 x 30 x 20 block on the Top plane with a 3 mm fillet on one upright edge and a
+/// 2 mm chamfer on the opposite one, and the ids of the extrude, fillet and chamfer.
+fn rounded_block() -> (anvil_model::Document, u32, u32, u32) {
+    use anvil_kernel::{EdgeRef, FaceId, v2};
+    use anvil_model::{
+        BodyOp, ChamferFeature, ChamferKind, Dim, EndCondition, ExtrudeFeature, FilletFeature, FilletProfile,
+        PlaneRef, SketchFeature,
+    };
+    let mut doc = anvil_model::Document::new();
+    let mut sf = SketchFeature::new(PlaneRef::Top);
+    sf.sketch.add_rectangle(v2(0.0, 0.0), v2(40.0, 30.0));
+    let sk = doc.add_feature(FeatureKind::Sketch(sf));
+    let base = doc.add_feature(FeatureKind::Extrude(ExtrudeFeature {
+        sketch: sk,
+        end: EndCondition::Blind,
+        depth: Dim::Value(20.0),
+        op: BodyOp::Boss,
+        ..Default::default()
+    }));
+    let side = |e: u32| FaceId::side(base, e);
+    let fillet = doc.add_feature(FeatureKind::Fillet(FilletFeature {
+        edges: vec![EdgeRef::new(side(0), side(1))],
+        radius: Dim::Value(3.0),
+        profile: FilletProfile::Circular,
+        tangent_propagation: false,
+    }));
+    let chamfer = doc.add_feature(FeatureKind::Chamfer(ChamferFeature {
+        edges: vec![EdgeRef::new(side(2), side(3))],
+        distance: Dim::Value(2.0),
+        kind: ChamferKind::EqualDistance,
+        tangent_propagation: false,
+    }));
+    (doc, base, fillet, chamfer)
+}
+
+/// A quarter turn of a 10 x 10 square 10 mm from a vertical axis, on the Front plane.
+fn quarter_ring() -> (anvil_model::Document, u32) {
+    use anvil_kernel::v2;
+    use anvil_model::{Dim, PlaneRef, RevolveFeature, SketchFeature};
+    let mut doc = anvil_model::Document::new();
+    let mut sf = SketchFeature::new(PlaneRef::Front);
+    let s = &mut sf.sketch;
+    let (p, q) = (s.add_point(v2(0.0, -50.0)), s.add_point(v2(0.0, 50.0)));
+    let axis = s.add_line(p, q);
+    s.entities[axis].construction = true;
+    s.add_rectangle(v2(10.0, 0.0), v2(20.0, 10.0));
+    let sk = doc.add_feature(FeatureKind::Sketch(sf));
+    let r = doc.add_feature(FeatureKind::Revolve(RevolveFeature {
+        sketch: sk,
+        axis,
+        angle: Dim::Value(90.0),
+        ..Default::default()
+    }));
+    (doc, r)
+}
+
+/// The model dimension of `item` on `feature`, resolved in its view.
+fn resolved(
+    d: &Drawing,
+    part: &PartData,
+    g: &HashMap<u32, ViewGeometry>,
+    feature: u32,
+    item: ModelItem,
+) -> dims::Resolved {
+    let dim = d
+        .dimensions
+        .iter()
+        .find(|x| matches!(&x.source, DimSource::Model { feature: f, item: i } if *f == feature && i.same(&item)))
+        .unwrap_or_else(|| panic!("no {item:?} dimension"));
+    let v = d.view(dim.view).expect("view");
+    let cx = dims::ViewContext {
+        part: Some(part),
+        geometry: g.get(&v.id),
+        orientation: v.role.orientation(d.sheet.projection),
+        scale: d.sheet.scale.factor(),
+    };
+    dims::resolve(dim, &cx, None).expect("resolves")
+}
+
+#[test]
+fn fillet_chamfer_and_revolve_sizes_are_model_dimensions() {
+    let (doc, _, fillet, chamfer) = rounded_block();
+    let mut d = Drawing::standard("block.anvprt".into(), Sheet::default());
+    let (part, g) = drawn(&doc, &d);
+    for dim in dims::model_dimensions(&d, &part, &g) {
+        d.add_dimension(dim);
+    }
+    let v = values(&d, &part, &g);
+    // The upright edges are seen end on from the top: the fillet as an arc, the chamfer
+    // as a line whose legs are its distance.
+    assert!(v.contains(&(ViewRole::Top, "R3".into())), "{v:?}");
+    assert!(v.contains(&(ViewRole::Top, "2".into())), "{v:?}");
+    // The fillet's arc in the top view: centre 3 mm in from the corner at (40, 0), a
+    // quarter turn from (37, 0) to (40, 3).
+    let r = resolved(&d, &part, &g, fillet, ModelItem::Radius);
+    assert_eq!(r.value, 3.0);
+    let at = |r: &dims::Resolved| -> Vec<[i64; 2]> {
+        r.sketch
+            .points
+            .iter()
+            .skip(1)
+            .map(|p| [(p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64])
+            .collect()
+    };
+    assert_eq!(at(&r), vec![[370000, 30000], [370000, 0], [400000, 30000]]);
+    // The chamfer's line runs from (0, 28) to (2, 30), dimensioned across its 2 mm width.
+    let c = resolved(&d, &part, &g, chamfer, ModelItem::Chamfer);
+    assert!(matches!(c.constraint, anvil_sketch::Constraint::HDistance { value: 2.0, .. }));
+    assert_eq!((c.value, at(&c)), (2.0, vec![[0, 280000], [20000, 300000]]));
+    // Inserting again adds nothing.
+    assert!(dims::model_dimensions(&d, &part, &g).is_empty());
+
+    let (doc, rev) = quarter_ring();
+    let mut d = Drawing::standard("ring.anvprt".into(), Sheet::default());
+    let (part, g) = drawn(&doc, &d);
+    for dim in dims::model_dimensions(&d, &part, &g) {
+        d.add_dimension(dim);
+    }
+    let v = values(&d, &part, &g);
+    assert!(v.contains(&(ViewRole::Top, "90\u{b0}".into())), "{v:?}");
+    // Seen from above the axis, the start face runs out along +x to the profile's outer
+    // edge at 20 mm and the end face a quarter turn clockwise, to (0, -20); the angle is
+    // measured counter-clockwise from the end face to the start face.
+    let a = resolved(&d, &part, &g, rev, ModelItem::Angle);
+    assert!(matches!(a.constraint, anvil_sketch::Constraint::RayAngle { degrees: 90.0, .. }));
+    assert!((a.value - 90.0).abs() < 1e-9);
+    let p = |i: usize| a.sketch.points[i];
+    assert!(p(2).x == 20.0 && p(2).y == 0.0 && p(4).x.abs() < 1e-9 && (p(4).y + 20.0).abs() < 1e-9);
+
+    // A full turn has no start or end face, so no angle to show.
+    let (mut doc, rev) = quarter_ring();
+    if let Some(FeatureKind::Revolve(r)) = doc.feature_mut(rev).map(|f| &mut f.kind) {
+        r.angle = anvil_model::Dim::Value(360.0);
+    }
+    let d = Drawing::standard("ring.anvprt".into(), Sheet::default());
+    let (part, g) = drawn(&doc, &d);
+    assert!(part.revolves.is_empty());
+    assert!(dims::model_dimensions(&d, &part, &g).is_empty());
+}
+
+/// The part's width along X, from its exact bodies.
+fn width(doc: &anvil_model::Document, cfg: Option<&str>) -> f64 {
+    let part = part_data(doc, cfg, "p").expect("part");
+    let (lo, hi) = part
+        .bodies
+        .iter()
+        .filter_map(|b| b.bounds())
+        .fold((DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
+    hi.x - lo.x
+}
+
+fn model_dim(feature: u32, item: ModelItem) -> DimSource {
+    DimSource::Model { feature, item }
+}
+
+/// The plate's extrude and the index of its 40 mm width dimension.
+fn plate_ids(doc: &anvil_model::Document, sk: u32) -> (u32, ModelItem) {
+    let ext = doc
+        .features
+        .iter()
+        .find(|f| matches!(f.kind, FeatureKind::Extrude(_)))
+        .map(|f| f.id)
+        .expect("extrude");
+    let ci = match doc.feature(sk).map(|f| &f.kind) {
+        Some(FeatureKind::Sketch(sf)) => sf.sketch.constraints.iter().position(|c| c.value() == Some(40.0)),
+        _ => None,
+    }
+    .expect("width");
+    (ext, ModelItem::Sketch { constraint: ci, kind: "Length".into() })
+}
+
+#[test]
+fn changing_a_model_dimension_from_the_drawing_changes_the_part() {
+    use edit::set_model_dimension;
+    let (doc, sk) = plate(40.0);
+    let (ext, width_dim) = plate_ids(&doc, sk);
+    // A sketch dimension: the plate gets 55 wide, and the drawing shows it.
+    let out = set_model_dimension(&doc, None, &model_dim(sk, width_dim), 55.0).expect("changed");
+    assert!((width(&out, None) - 55.0).abs() < 1e-9);
+    let mut d = Drawing::standard("plate.anvprt".into(), Sheet::default());
+    let (part, g) = drawn(&out, &d);
+    for dim in dims::model_dimensions(&d, &part, &g) {
+        d.add_dimension(dim);
+    }
+    assert!(values(&d, &part, &g).contains(&(ViewRole::Front, "55".into())));
+    // The saved part opens with the new size.
+    let back = anvil_model::Document::from_json(&out.to_json().expect("json")).expect("reopens");
+    assert!((width(&back, None) - 55.0).abs() < 1e-9);
+    // An extrude depth.
+    let out = set_model_dimension(&doc, None, &model_dim(ext, ModelItem::Depth), 12.5).expect("depth");
+    assert_eq!(part_data(&out, None, "p").expect("part").depths[0].depth, 12.5);
+
+    // Values that do not work leave the part alone and say why.
+    let err = |r: Result<anvil_model::Document, PartError>| r.expect_err("refused").0;
+    assert_eq!(
+        err(set_model_dimension(&doc, None, &model_dim(ext, ModelItem::Depth), 0.0)),
+        "the value must be more than 0"
+    );
+    let reference = DimSource::Reference {
+        picks: Vec::new(),
+        measure: anvil_sketch::Constraint::Length { line: 0, value: 1.0 },
+        orientation: Orientation::Front,
+    };
+    assert!(err(set_model_dimension(&doc, None, &reference, 5.0)).starts_with("a reference dimension"));
+    let mut by_expr = doc.clone();
+    if let Some(FeatureKind::Extrude(e)) = by_expr.feature_mut(ext).map(|f| &mut f.kind) {
+        e.depth = anvil_model::Dim::Expr("2*5".into());
+    }
+    assert_eq!(
+        err(set_model_dimension(&by_expr, None, &model_dim(ext, ModelItem::Depth), 7.0)),
+        "this dimension is set by the expression 2*5; change it in the part"
+    );
+    let mut d = Drawing::standard("plate.anvprt".into(), Sheet::default());
+    let (part, g) = drawn(&by_expr, &d);
+    for dim in dims::model_dimensions(&d, &part, &g) {
+        d.add_dimension(dim);
+    }
+    let depth =
+        d.dimensions.iter().find(|x| x.source == model_dim(ext, ModelItem::Depth)).expect("depth dim");
+    assert_eq!(dims::expression(depth, &part).as_deref(), Some("2*5"));
+
+    // A fillet radius, and one too large for its faces, which is refused.
+    let (block, _, fillet, chamfer) = rounded_block();
+    let out = set_model_dimension(&block, None, &model_dim(fillet, ModelItem::Radius), 5.0).expect("radius");
+    let part = part_data(&out, None, "p").expect("part");
+    assert_eq!((part.fillets[0].value, part.fillets[0].faces[0].radius), (5.0, 5.0));
+    let e = err(set_model_dimension(&block, None, &model_dim(fillet, ModelItem::Radius), 100.0));
+    assert!(
+        e.starts_with("Fillet1 would fail with that value: the fillet radius 100 mm does not fit"),
+        "{e}"
+    );
+    let out =
+        set_model_dimension(&block, None, &model_dim(chamfer, ModelItem::Chamfer), 4.0).expect("chamfer");
+    assert_eq!(part_data(&out, None, "p").expect("part").chamfers[0].value, 4.0);
+    // A revolve angle.
+    let (ring, rev) = quarter_ring();
+    let out = set_model_dimension(&ring, None, &model_dim(rev, ModelItem::Angle), 120.0).expect("angle");
+    assert_eq!(part_data(&out, None, "p").expect("part").revolves[0].value, 120.0);
+    assert_eq!(
+        err(set_model_dimension(&ring, None, &model_dim(rev, ModelItem::Angle), 400.0)),
+        "a revolve turns at most 360 degrees"
+    );
+    // A dimension that is gone from the part.
+    let e = err(set_model_dimension(&ring, None, &model_dim(999, ModelItem::Depth), 5.0));
+    assert!(e.contains("no longer in the part"), "{e}");
+}
+
+#[test]
+fn a_configured_dimension_changes_only_in_the_configuration_shown() {
+    use anvil_model::{ConfigParam, DimSlot};
+    let (mut doc, sk) = plate(40.0);
+    let (ext, width_dim) = plate_ids(&doc, sk);
+    let home = doc.active_configuration;
+    doc.add_configuration("Thick", None).expect("config");
+    doc.configure(ConfigParam::Dimension { feature: ext, slot: DimSlot::Depth }).expect("configured");
+    // Adding a configuration shows it; go back to the first.
+    doc.activate_configuration(home).expect("back");
+    doc.rebuild();
+    let active = doc.active_configuration_name().to_string();
+    assert_ne!(active, "Thick");
+    // Changed in the drawing's configuration, which is not the part's active one.
+    let out = edit::set_model_dimension(&doc, Some("Thick"), &model_dim(ext, ModelItem::Depth), 25.0)
+        .expect("changed");
+    assert_eq!(out.active_configuration, doc.active_configuration);
+    let depth = |cfg: &str| part_data(&out, Some(cfg), "p").expect("part").depths[0].depth;
+    assert_eq!((depth("Thick"), depth(&active)), (25.0, 10.0));
+    // An unconfigured dimension changes in every configuration.
+    let out =
+        edit::set_model_dimension(&doc, Some("Thick"), &model_dim(sk, width_dim), 70.0).expect("changed");
+    for cfg in ["Thick", active.as_str()] {
+        assert!((width(&out, Some(cfg)) - 70.0).abs() < 1e-9, "{cfg}");
+    }
+}
+
+#[test]
+fn typed_values_take_numbers_and_arithmetic() {
+    use edit::parse_value;
+    assert_eq!(parse_value(" 12.5 ").expect("n"), 12.5);
+    assert_eq!(parse_value("20+2.5").expect("n"), 22.5);
+    assert_eq!(parse_value("90/4\u{b0}").expect("n"), 22.5);
+    assert_eq!(parse_value("8mm").expect("n"), 8.0);
+    assert_eq!(parse_value("").expect_err("empty").0, "type a value");
+    assert_eq!(
+        parse_value("abc").expect_err("var").0,
+        "\"abc\" is not a number; to drive this dimension by a variable, set it in the part"
+    );
+    assert_eq!(parse_value("1+").expect_err("bad").0, "\"1+\" is not a number");
+}

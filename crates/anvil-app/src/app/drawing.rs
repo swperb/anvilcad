@@ -7,6 +7,11 @@
 //! Views are projected on a background thread from the part file on disk, so the window
 //! stays responsive; the sheet shows progress and the work can be cancelled. The part file
 //! is watched, so saving the part updates the drawing.
+//!
+//! A model dimension's value can be changed from the drawing, which changes the part: the
+//! change is worked out and checked on a background thread, the part file is saved, and
+//! Undo writes the part back as it was (see `docs/re/drawings.md`, "Changing a model
+//! dimension from the drawing").
 
 use super::AnvilApp;
 use crate::file_error::{FileFailure, FileOp};
@@ -42,6 +47,97 @@ struct Job {
     progress: Arc<Progress>,
     rx: Receiver<JobResult>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A change the drawing made to its part file: the file's text before and after, so Undo
+/// and Redo can write either back while the file is still as the drawing left it.
+#[derive(Clone)]
+struct PartChange {
+    path: PathBuf,
+    before: String,
+    after: String,
+    /// Which dimension changed, for status lines: "Boss-Extrude1 depth".
+    what: String,
+    /// The value before and after, as shown.
+    from: String,
+    to: String,
+}
+
+/// One undo step: the drawing before it, and the part change it made, if any.
+struct Step {
+    drawing: Drawing,
+    part: Option<PartChange>,
+}
+
+/// A model dimension's new value being worked out and saved on a background thread.
+struct EditJob {
+    rx: Receiver<Result<PartChange, String>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The value field of the selected model dimension: which dimension it is for, the text
+/// typed, and why the last value was refused.
+#[derive(Default)]
+struct ValueField {
+    dim: Option<u32>,
+    text: String,
+    /// The value the text was filled from.
+    base: f64,
+    error: Option<String>,
+    /// Put the keyboard in the field on the next frame (the value was double-clicked).
+    focus: bool,
+}
+
+/// `text` ending with a full stop.
+fn sentence(text: &str) -> String {
+    let t = text.trim_end();
+    if t.ends_with('.') {
+        t.to_string()
+    } else {
+        format!("{t}.")
+    }
+}
+
+/// Writes `text` to `path` through a temporary file, so a crash never leaves half a part.
+fn write_part(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("anvprt.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Works out the part with model dimension `source` set to `value` in `configuration`,
+/// and saves it. Runs on a background thread.
+fn change_part(
+    path: &Path,
+    configuration: Option<&str>,
+    source: &anvil_drawing::DimSource,
+    from: f64,
+    value: f64,
+) -> Result<PartChange, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let before = std::fs::read_to_string(path).map_err(|e| format!("cannot read the part {name}: {e}"))?;
+    let doc =
+        anvil_model::Document::from_json(&before).map_err(|e| format!("cannot open the part {name}: {e}"))?;
+    let out =
+        anvil_drawing::edit::set_model_dimension(&doc, configuration, source, value).map_err(|e| e.0)?;
+    let after = out.to_json().map_err(|e| format!("cannot save the part {name}: {e}"))?;
+    write_part(path, &after).map_err(|e| format!("cannot save the part {name}: {e}"))?;
+    let what = match source {
+        anvil_drawing::DimSource::Model { feature, item } => {
+            let f = doc.feature(*feature).map(|f| f.name.clone()).unwrap_or_default();
+            let size = match item {
+                anvil_drawing::ModelItem::Sketch { .. } => "dimension",
+                anvil_drawing::ModelItem::Depth => "depth",
+                anvil_drawing::ModelItem::Radius => "radius",
+                anvil_drawing::ModelItem::Chamfer => "distance",
+                anvil_drawing::ModelItem::Angle => "angle",
+            };
+            format!("{f} {size}")
+        }
+        _ => String::new(),
+    };
+    let (from, to) = (dims::format_number(from), dims::format_number(value));
+    Ok(PartChange { path: path.to_path_buf(), before, after, what, from, to })
 }
 
 /// How the sheet sits in the view area: `zoom` screen points per sheet millimetre and the
@@ -98,8 +194,16 @@ pub(super) struct DrawingSession {
     saved: Drawing,
     committed: Drawing,
     pub path: Option<PathBuf>,
-    undo: Vec<Drawing>,
-    redo: Vec<Drawing>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// A model dimension's new value being applied to the part.
+    edit: Option<EditJob>,
+    /// The selected model dimension's value field.
+    value: ValueField,
+    /// A status line from work finished while the harness waited, shown on the next frame.
+    news: Option<String>,
+    /// What to say when the views now updating come in, instead of "Views updated".
+    announce: Option<String>,
     pub selected: Option<u32>,
     /// The selected dimension.
     selected_dim: Option<u32>,
@@ -159,6 +263,10 @@ impl DrawingSession {
             path,
             undo: Vec::new(),
             redo: Vec::new(),
+            edit: None,
+            value: ValueField::default(),
+            news: None,
+            announce: None,
             selected: None,
             selected_dim: None,
             selected_callout: None,
@@ -268,9 +376,133 @@ impl DrawingSession {
 
     /// Waits for a running update to finish (the headless harness, so runs repeat).
     pub fn finish_update(&mut self) {
+        if let Some(t) = self.edit.as_mut().and_then(|j| j.thread.take()) {
+            let _ = t.join();
+        }
+        if let Some(msg) = self.poll_edit() {
+            self.news = Some(msg);
+        }
         if let Some(t) = self.job.as_mut().and_then(|j| j.thread.take()) {
             let _ = t.join();
         }
+    }
+
+    /// The selected model dimension's value field: Enter or Change sets the part's
+    /// dimension to what is typed, Escape puts the value back. Returns a status line.
+    fn value_row(&mut self, ui: &mut egui::Ui, id: u32, value: f64, degrees: bool) -> Option<String> {
+        // A new dimension, or a new value from the part while nothing has been typed.
+        let untouched = self.value.text.trim() == dims::format_number(self.value.base);
+        if self.value.dim != Some(id) || (untouched && self.value.base != value && self.edit.is_none()) {
+            let error = self.value.error.take().filter(|_| self.value.dim == Some(id));
+            self.value = ValueField {
+                dim: Some(id),
+                text: dims::format_number(value),
+                base: value,
+                error,
+                focus: self.value.focus,
+            };
+        }
+        let busy = self.edit.is_some();
+        let mut status = None;
+        ui.horizontal(|ui| {
+            let name = ui.label("Value").id;
+            let r = ui
+                .add_enabled(!busy, egui::TextEdit::singleline(&mut self.value.text).desired_width(80.0))
+                .labelled_by(name);
+            if std::mem::take(&mut self.value.focus) {
+                r.request_focus();
+            }
+            ui.label(if degrees { "\u{b0}" } else { "mm" });
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.value.text = dims::format_number(value);
+                self.value.error = None;
+            }
+            let changed = self.value.text.trim() != dims::format_number(value);
+            let click = ui
+                .add_enabled(!busy && changed, egui::Button::new("Change"))
+                .on_hover_text("Change the part's dimension to this value and save the part")
+                .clicked();
+            if busy {
+                ui.spinner();
+            }
+            if (enter && changed) || click {
+                self.apply_value(id);
+                if self.edit.is_some() {
+                    status = Some(format!("Changing the dimension in {}", self.part_name()));
+                }
+            }
+        });
+        status
+    }
+
+    /// Starts setting model dimension `id` to the value typed in its field.
+    fn apply_value(&mut self, id: u32) {
+        let value = match anvil_drawing::edit::parse_value(&self.value.text) {
+            Ok(v) => v,
+            Err(e) => {
+                self.value.error = Some(format!("Not changed: {}", sentence(&e.0)));
+                return;
+            }
+        };
+        let Some(d) = self.drawing.dimension(id) else { return };
+        if d.is_reference() || self.edit.is_some() {
+            return;
+        }
+        let Some(model) = self.model_path() else {
+            self.value.error = Some("The drawing has no part. Use Change Part to choose one.".into());
+            return;
+        };
+        let source = d.source.clone();
+        let from = self.value.base;
+        let configuration = self.drawing.configuration.clone();
+        let (tx, rx) = channel();
+        let thread = std::thread::Builder::new().name("drawing dimension".into()).spawn(move || {
+            let _ = tx.send(change_part(&model, configuration.as_deref(), &source, from, value));
+        });
+        match thread {
+            Ok(t) => {
+                self.value.error = None;
+                self.edit = Some(EditJob { rx, thread: Some(t) });
+            }
+            Err(e) => self.value.error = Some(format!("Not changed: {}", sentence(&e.to_string()))),
+        }
+    }
+
+    /// Takes in a finished dimension change. Returns a status line to show, if there is news.
+    fn poll_edit(&mut self) -> Option<String> {
+        let j = self.edit.as_ref()?;
+        let result = match j.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("the change stopped unexpectedly".into()),
+        };
+        self.edit = None;
+        Some(match result {
+            Ok(change) => {
+                let news = format!(
+                    "Changed {} from {} to {} and saved {}",
+                    change.what,
+                    change.from,
+                    change.to,
+                    self.part_name()
+                );
+                self.undo.push(Step { drawing: self.drawing.clone(), part: Some(change) });
+                if self.undo.len() > 200 {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+                self.value.dim = None;
+                self.start_update();
+                self.announce = Some(news.clone());
+                news
+            }
+            Err(e) => {
+                let msg = format!("Not changed: {}", sentence(&e));
+                self.value.error = Some(msg.clone());
+                msg
+            }
+        })
     }
 
     /// Takes in a finished update. Returns a status line to show, if there is news.
@@ -285,6 +517,7 @@ impl DrawingSession {
         };
         self.job = None;
         self.generation += 1;
+        let announce = self.announce.take();
         Some(match result {
             JobResult::Done(g, part, picks) => {
                 self.geometry = g.geometry;
@@ -293,7 +526,7 @@ impl DrawingSession {
                 self.pickables = picks;
                 self.problem = None;
                 self.stale = false;
-                let mut news = "Views updated".to_string();
+                let mut news = announce.unwrap_or_else(|| "Views updated".to_string());
                 if std::mem::take(&mut self.fit_pending) {
                     self.fit_scale();
                     // Part of making the drawing, not a change to undo.
@@ -372,7 +605,7 @@ impl DrawingSession {
             return if any {
                 "Every model dimension is already in the views".into()
             } else {
-                "The part has no sketch dimension or extrude depth that a front, top or side view sees at full size"
+                "The part has no sketch dimension, depth, fillet, chamfer or revolve angle that a front, top or side view sees at full size"
                     .into()
             };
         }
@@ -468,7 +701,8 @@ impl DrawingSession {
             return;
         }
         if self.drawing != self.committed {
-            self.undo.push(std::mem::replace(&mut self.committed, self.drawing.clone()));
+            let drawing = std::mem::replace(&mut self.committed, self.drawing.clone());
+            self.undo.push(Step { drawing, part: None });
             if self.undo.len() > 200 {
                 self.undo.remove(0);
             }
@@ -609,29 +843,68 @@ impl AnvilApp {
 
     pub(super) fn drawing_undo(&mut self, redo: bool) {
         let Some(s) = &mut self.drw else { return };
+        if s.edit.is_some() {
+            self.status = "A dimension is still being changed; undo once it is done".into();
+            return;
+        }
         let (from, to) = if redo { (&mut s.redo, &mut s.undo) } else { (&mut s.undo, &mut s.redo) };
-        if let Some(d) = from.pop() {
-            let old = std::mem::replace(&mut s.drawing, d);
-            let part_changed = old.model != s.drawing.model;
-            to.push(old);
-            s.committed = s.drawing.clone();
-            s.scale_text = s.drawing.sheet.scale.to_string();
-            if s.selected.is_some_and(|id| s.drawing.view(id).is_none()) {
-                s.selected = None;
+        let Some(step) = from.pop() else { return };
+        if let Some(pc) = &step.part {
+            // Write the part back only while it is as the drawing left it, so a change
+            // made to it since, in the part or another program, is never lost.
+            let (expect, write) = if redo { (&pc.before, &pc.after) } else { (&pc.after, &pc.before) };
+            let name = pc.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let now = std::fs::read_to_string(&pc.path);
+            if now.as_ref().ok() != Some(expect) {
+                self.message = Some((
+                    if redo { "Redo" } else { "Undo" }.into(),
+                    format!(
+                        "{name} has changed since the drawing changed {} from {} to {}, so the drawing cannot {} that. Open the part to change it there.",
+                        pc.what,
+                        pc.from,
+                        pc.to,
+                        if redo { "redo" } else { "undo" }
+                    ),
+                ));
+                return;
             }
-            if s.selected_dim.is_some_and(|id| s.drawing.dimension(id).is_none()) {
-                s.selected_dim = None;
+            if let Err(e) = write_part(&pc.path, write) {
+                from.push(step);
+                self.message = Some((
+                    if redo { "Redo" } else { "Undo" }.into(),
+                    format!("Cannot save {name}: {e}. Check that the file can be written, then try again."),
+                ));
+                return;
             }
-            if s.selected_callout.is_some_and(|id| !s.drawing.callouts.iter().any(|c| c.id == id)) {
-                s.selected_callout = None;
-            }
-            if part_changed
-                || s.projected_for != Some(s.drawing.sheet.projection)
-                || s.configured_for.as_ref() != Some(&s.drawing.configuration)
-                || s.derived_for.as_ref() != Some(&derived_key(&s.drawing))
-            {
-                s.start_update();
-            }
+            self.status = if redo {
+                format!("Redid: {} is {} again in {name}", pc.what, pc.to)
+            } else {
+                format!("Undid: {} is {} again in {name}", pc.what, pc.from)
+            };
+            s.announce = Some(self.status.clone());
+        }
+        let Step { drawing, part } = step;
+        let old = std::mem::replace(&mut s.drawing, drawing);
+        let part_changed = old.model != s.drawing.model || part.is_some();
+        to.push(Step { drawing: old, part });
+        s.committed = s.drawing.clone();
+        s.scale_text = s.drawing.sheet.scale.to_string();
+        s.value.dim = None;
+        if s.selected.is_some_and(|id| s.drawing.view(id).is_none()) {
+            s.selected = None;
+        }
+        if s.selected_dim.is_some_and(|id| s.drawing.dimension(id).is_none()) {
+            s.selected_dim = None;
+        }
+        if s.selected_callout.is_some_and(|id| !s.drawing.callouts.iter().any(|c| c.id == id)) {
+            s.selected_callout = None;
+        }
+        if part_changed
+            || s.projected_for != Some(s.drawing.sheet.projection)
+            || s.configured_for.as_ref() != Some(&s.drawing.configuration)
+            || s.derived_for.as_ref() != Some(&derived_key(&s.drawing))
+        {
+            s.start_update();
         }
     }
 
@@ -867,8 +1140,14 @@ impl AnvilApp {
     fn drawing_tick(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let Some(s) = &mut self.drw else { return };
+        if let Some(msg) = s.news.take().or_else(|| s.poll_edit()) {
+            self.status = msg;
+        }
         if let Some(msg) = s.poll() {
             self.status = msg;
+        }
+        if s.edit.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if s.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1280,6 +1559,14 @@ impl AnvilApp {
     /// selected dimension.
     fn drawing_dimensions_pane(&mut self, ui: &mut egui::Ui) {
         let pal = Palette::of(ui);
+        let mut status = None;
+        self.dimensions_pane_body(ui, &pal, &mut status);
+        if let Some(msg) = status {
+            self.status = msg;
+        }
+    }
+
+    fn dimensions_pane_body(&mut self, ui: &mut egui::Ui, pal: &Palette, status: &mut Option<String>) {
         let Some(s) = &mut self.drw else { return };
         ui.add_space(6.0);
         theme::section_label(ui, "Dimensions");
@@ -1327,14 +1614,34 @@ impl AnvilApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{kind}: {}", d.text.text)).strong());
         });
-        ui.label(
-            RichText::new(if d.reference {
-                "Measured from the view. Drag its value to move it."
+        if d.reference {
+            ui.label(
+                RichText::new("Measured from the view. Drag its value to move it.").color(pal.text_weak),
+            );
+        } else {
+            let expression = s
+                .drawing
+                .dimension(id)
+                .zip(s.part.as_ref())
+                .and_then(|(dim, part)| dims::expression(dim, part));
+            if let Some(e) = expression {
+                ui.label(
+                    RichText::new(format!(
+                        "Set by the expression {e}; change it in the part. Drag its value to move it."
+                    ))
+                    .color(pal.text_weak),
+                );
             } else {
-                "From the part; change it in the part. Drag its value to move it."
-            })
-            .color(pal.text_weak),
-        );
+                *status = s.value_row(ui, d.id, d.value, d.text.text.ends_with('\u{b0}'));
+                ui.label(
+                    RichText::new("Changing the value changes the part and saves it; Undo puts it back. Drag the value to move it.")
+                        .color(pal.text_weak),
+                );
+            }
+        }
+        if let Some(e) = s.value.error.as_ref().filter(|_| s.value.dim == Some(id)) {
+            ui.label(RichText::new(e).color(pal.error));
+        }
         if theme::secondary_button(ui, "Delete").clicked() {
             s.delete_dimension();
         }
@@ -1469,9 +1776,37 @@ impl AnvilApp {
             centre: DVec2::new(w * 0.5, h * 0.5),
         };
         let focused_text = ctx.memory(|m| m.focused().is_some());
+        // Double-clicking a model dimension's value opens it for a new value, as in other
+        // CAD; double-clicking anywhere else fits the sheet.
+        let edit_dim = if resp.double_clicked() && !s.any_tool() {
+            let pic = s.picture();
+            s.view.zip(resp.interact_pointer_pos()).and_then(|(sv, m)| {
+                let p = to_sheet(&sv, rect, m);
+                pic.dims
+                    .iter()
+                    .find(|d| {
+                        let (lo, hi) = d.text_box;
+                        !d.reference
+                            && p.x >= lo.x - 0.5
+                            && p.x <= hi.x + 0.5
+                            && p.y >= lo.y - 0.5
+                            && p.y <= hi.y + 0.5
+                    })
+                    .map(|d| d.id)
+            })
+        } else {
+            None
+        };
+        if let Some(id) = edit_dim {
+            s.selected_dim = Some(id);
+            s.selected_callout = None;
+            s.selected = None;
+            s.value.dim = None;
+            s.value.focus = true;
+        }
         if s.view.is_none()
             || (!focused_text && ctx.input(|i| i.key_pressed(egui::Key::F)))
-            || resp.double_clicked()
+            || (resp.double_clicked() && edit_dim.is_none())
         {
             s.view = Some(fit(rect));
         }
@@ -2331,6 +2666,93 @@ mod tests {
             .collect();
         assert_eq!(dims.len(), 3);
         assert!(f.entities.iter().any(|e| e.get(1) == Some("B-31")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The part file's block width, rebuilt from the file.
+    fn part_width(path: &Path) -> f64 {
+        let part = anvil_drawing::load_part(path, None).expect("part");
+        part.bodies.iter().filter_map(|b| b.bounds()).map(|(lo, hi)| hi.x - lo.x).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_model_dimension_changed_in_the_drawing_saves_the_part_and_undo_restores_it() {
+        let ctx = egui::Context::default();
+        let mut app = AnvilApp::new(&ctx, None, None, None);
+        let dir = temp_dir("edit");
+        let part = dir.join("b.anvprt");
+        let mut doc = block_part(30.0);
+        if let Some(anvil_model::FeatureKind::Sketch(sf)) = doc.features.first_mut().map(|f| &mut f.kind) {
+            let o = sf.sketch.entities[0].points()[0];
+            sf.sketch.add_constraint(anvil_sketch::Constraint::Coincident { p: o, q: anvil_sketch::ORIGIN });
+            sf.sketch.add_constraint(anvil_sketch::Constraint::Length { line: 0, value: 30.0 });
+        }
+        doc.save(&part).expect("save");
+        let original = std::fs::read_to_string(&part).expect("read");
+        let file = dir.join("b.anvdrw");
+        let mut d = Drawing::standard(String::new(), Sheet::default());
+        d.set_model(&part, Some(&file));
+        d.save(&file).expect("save drawing");
+        app.open_path(&file);
+        settle(&ctx, &mut app);
+        app.run_builtin(&ctx, "Model Dimensions").expect("command");
+        step(&ctx, &mut app);
+        let width_dim = |app: &AnvilApp| {
+            let s = app.drw.as_ref().expect("drawing");
+            s.picture()
+                .dims
+                .iter()
+                .find(|d| d.value == 30.0 || d.value == 45.0)
+                .map(|d| (d.id, d.text.text.clone()))
+        };
+        let (id, text) = width_dim(&app).expect("the width");
+        assert_eq!(text, "30");
+        let set = |app: &mut AnvilApp, text: &str| {
+            let s = app.drw.as_mut().expect("drawing");
+            s.selected_dim = Some(id);
+            s.value = ValueField { dim: Some(id), text: text.into(), base: 30.0, error: None, focus: false };
+            s.apply_value(id);
+        };
+
+        // A value the part cannot take is refused and the file is left alone.
+        set(&mut app, "0");
+        settle(&ctx, &mut app);
+        let error = app.drw.as_ref().and_then(|s| s.value.error.clone());
+        assert_eq!(error.as_deref(), Some("Not changed: the value must be more than 0."));
+        assert_eq!(std::fs::read_to_string(&part).expect("read"), original);
+
+        // A new value changes and saves the part; the drawing follows.
+        set(&mut app, "40+5");
+        settle(&ctx, &mut app);
+        assert_eq!(app.status, "Changed Sketch1 dimension from 30 to 45 and saved b.anvprt");
+        assert!((part_width(&part) - 45.0).abs() < 1e-9);
+        assert_eq!(width_dim(&app).map(|d| d.1).as_deref(), Some("45"));
+        // Saving the drawing is still up to the user, but the part is already saved.
+        assert!(app.drw.as_ref().is_some_and(|s| s.can_undo()));
+
+        // Undo writes the part back exactly as it was; Redo writes the change again.
+        app.undo();
+        settle(&ctx, &mut app);
+        assert_eq!(std::fs::read_to_string(&part).expect("read"), original);
+        assert_eq!(width_dim(&app).map(|d| d.1).as_deref(), Some("30"));
+        assert_eq!(app.status, "Undid: Sketch1 dimension is 30 again in b.anvprt");
+        app.redo();
+        settle(&ctx, &mut app);
+        assert!((part_width(&part) - 45.0).abs() < 1e-9);
+        assert_eq!(width_dim(&app).map(|d| d.1).as_deref(), Some("45"));
+
+        // A part changed since, elsewhere, is never overwritten by Undo.
+        let mut other = anvil_model::Document::load(&part).expect("load");
+        other.custom_properties.push(anvil_model::CustomProperty {
+            name: "Note".into(),
+            kind: anvil_model::PropertyKind::Text,
+            value: "changed in the part".into(),
+        });
+        other.save(&part).expect("save");
+        let changed = std::fs::read_to_string(&part).expect("read");
+        app.undo();
+        assert!(app.message.as_ref().is_some_and(|m| m.1.starts_with("b.anvprt has changed since")));
+        assert_eq!(std::fs::read_to_string(&part).expect("read"), changed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
