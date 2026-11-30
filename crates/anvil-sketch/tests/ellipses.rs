@@ -236,13 +236,20 @@ fn dimensioning_an_ellipse() {
     assert!(near(s.profiles().unwrap()[0].area(), 360.0 * PI, 1e-6));
 }
 
-/// Tools that need curve intersections or offsets refuse an ellipse in plain words.
+/// Sketch Fillet and Offset refuse an ellipse in plain words, and leave the sketch as it
+/// was. (Trim, Extend and Split work on ellipses: `tests/edit_curves.rs`.)
 #[test]
-fn editing_tools_refuse_ellipses() {
+fn fillet_and_offset_refuse_ellipses() {
     let mut s = Sketch::new();
-    let ids = s.add_ellipse_sized(v2(0.0, 0.0), 30.0, 20.0, 0.0).unwrap();
-    let e = s.trim_at(ids.ellipse, v2(30.0, 0.0), Default::default()).unwrap_err();
+    let ids = s.add_elliptic_arc(v2(0.0, 0.0), 30.0, 20.0, 0.0, v2(1.0, 0.0), v2(0.0, 1.0)).unwrap();
+    let (p, q) = (s.add_point(v2(-40.0, 10.0)), s.add_point(v2(-20.0, 10.0)));
+    let l = s.add_line(p, q);
+    let before = s.clone();
+    let e = s
+        .fillet_entities(ids.ellipse, v2(25.0, 10.0), l, v2(-38.0, 10.0), Default::default(), None)
+        .unwrap_err();
     assert_eq!(e.to_string(), "this tool does not work on ellipses yet");
+    assert_eq!(s, before);
     let e = s.offset_entities(&[ids.ellipse], Default::default()).unwrap_err();
     assert_eq!(e.to_string(), "ellipses cannot be offset yet");
 }

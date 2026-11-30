@@ -216,8 +216,8 @@ impl Tool {
             (Tool::Fillet, _) => "Click a corner, or two curves.",
             (Tool::Chamfer, _) => "Click a corner where two lines meet, or two lines.",
             (Tool::Trim, _) => "Click the part of a curve to trim away.",
-            (Tool::Extend, _) => "Click a line or arc near the end to extend.",
-            (Tool::Split, _) => "Click a curve where it should split (two clicks on a circle).",
+            (Tool::Extend, _) => "Click a line, arc or partial ellipse near the end to extend.",
+            (Tool::Split, _) => "Click a curve where it should split (two clicks on a circle or ellipse).",
             (Tool::Mirror, _) => "Select the entities to mirror, then the mirror line last.",
             (t, _) if t.uses_selection() => "Select the entities, set the options, then Apply.",
             _ => "",
@@ -1206,11 +1206,11 @@ impl SketchSession {
             }
             Tool::Split => {
                 let Some(e) = entity else { return false };
-                if matches!(sk.entities[e].geom, Geom::Circle { .. }) {
+                if matches!(sk.entities[e].geom, Geom::Circle { .. } | Geom::Ellipse { .. }) {
                     match self.entity_picks.first().copied() {
                         Some((e1, p1)) if e1 == e => {
                             self.entity_picks.clear();
-                            sk.split_circle(e, p1, mouse).map(|_| Renumbering::identity(sk))
+                            sk.split_closed(e, p1, mouse).map(|_| Renumbering::identity(sk))
                         }
                         _ => {
                             self.entity_picks = vec![(e, mouse)];

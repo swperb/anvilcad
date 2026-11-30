@@ -140,6 +140,9 @@ Base C is `https://help.solidworks.com/2024/English/api/swconst/`, with pages
 | S77 | Spline tools; fixed spline length | A + `c_spline_tools.htm`, `t_set_fixed_length_for_spline.htm` | 2025 |
 | S78 | `ISketchManager::CreateSpline2`; `ISketchSpline` members | B + member pages | 2024 |
 | N3 | Ellipse: area and centroid of an elliptic segment | `https://en.wikipedia.org/wiki/Ellipse` | not Dassault |
+| S79 | Trim entities: overview, Trim PropertyManager, power trim, extending with power trim, corner, trim to closest (read again 2026-11-29 for #214) | A + `c_Trim_Entities.htm`, `HIDD_TRIM_CHOICES.htm`, `t_Trimming_with_Power_Trim.htm`, `t_Extending_with_Power_Trim.htm`, `t_Trimming_with_Corner.htm`, `t_Trimming_with_Trim_to_Closest.htm` | 2025 |
+| S80 | Extend entities (read 2026-11-29) | A + `t_Extend_Entities.htm` | 2025 |
+| S81 | Split entities (read 2026-11-29) | A + `c_split_entities.htm` | 2025 |
 
 ## Common behaviour
 
@@ -654,9 +657,9 @@ not run, for the reason given above: the inputs are prose pages.
 
 - **Decision.** Move, Copy, Rotate, Scale, Mirror, Linear and Circular Pattern move the
   ellipse's points and keep it; Mirror swaps a partial ellipse's ends so it stays
-  counter-clockwise. Trim, Extend, Split, Sketch Fillet, Sketch Chamfer and Offset refuse
-  an ellipse with a plain message in this slice: an offset of an ellipse is not an
-  ellipse, and trimming needs ellipse intersections, which come later.
+  counter-clockwise. Trim, Extend and Split work on ellipses since #214 (see "Editing
+  tools (#214)" below). Sketch Fillet, Sketch Chamfer and Offset still refuse an ellipse
+  with a plain message: an offset of an ellipse is not an ellipse.
 
 ### Features and export
 
@@ -824,7 +827,8 @@ AnvilCAD's own design.
 - **Editing tools.** Move, Copy, Rotate, Scale, Mirror and the patterns carry a spline's
   points (a similarity maps either kind onto the spline of the moved points). Trim,
   Extend, Split, Sketch Fillet, Sketch Chamfer and Offset refuse a spline with a plain
-  message, as for ellipses.
+  message. Since #214 a spline does cut and bound other curves for Trim and Extend (see
+  "Editing tools (#214)").
 - **Features.** Extrusions of profiles with splines are exact: each span's side is a
   cubic-by-linear B-spline face. Revolve, loft, drafted extrude and sweep paths refuse a
   spline in the exact kernel (#143), so the part is built on the faceted kernel and says
@@ -852,6 +856,115 @@ AnvilCAD's own design.
 38. A control point spline of four free vertices has 8 DOF; a spline through three free
     points has 6.
 39. A control point spline of three vertices, or a spline repeating a point, is refused.
+
+## Editing tools (#214)
+
+Studied on 2026-11-29 for issue #214 from S79–S81, retrieved and handled as in "How this
+was studied" (same retrieval method, text read with a script run with `python3 -I`,
+paraphrased). REA (`rea-agents` 6.10.1) was set up and its method kept: Observed,
+Inferred, Decision and Unknown apart, each observation citing its source. REA's analysis
+tools were not run, since the inputs are prose pages. The trim, extend and split rules for
+lines and arcs are in `sketch-tools.md` ("Trim Entities", "Extend Entities", "Split
+Entities"); this section records what changes for ellipses and splines.
+
+### What the sources say
+
+- **Observed (S81).** Split needs two split points on "a circle, full ellipse, or a closed
+  spline"; deleting a split point combines the two pieces into one.
+- **Observed (S80).** Extend Entities lengthens "a line, centerline, or arc" to meet
+  another entity; ellipses and splines are not named.
+- **Observed (S79).** Power trim can extend entities "along their natural paths"; an arc
+  has a largest extension either side, after which the extension moves to the other
+  side. No page names ellipses or splines among the entities trimmed or doing the
+  trimming, and none says what happens to a trimmed spline's points.
+- **Inferred (S81).** A partial ellipse or an open spline splits with one point, as a line
+  or arc does, since only the closed kinds are said to need two.
+- **Unknown.** How SOLIDWORKS stores a trimmed or split spline: whether the kept part keeps
+  the original shape exactly, and what happens to the spline points beyond a cut. The
+  pages show trimming only in videos, which were not used.
+
+### Intersections
+
+- **Decision.** Every kind of entity cuts every other (`anvil_sketch::intersect`).
+  Line with line, circle or ellipse, and circle with circle, are solved in closed form (a
+  line and an ellipse become a line and the unit circle in the ellipse's own scaled axes).
+  A circle or ellipse with an ellipse: the first's implicit equation along the ellipse is
+  a trigonometric polynomial of degree two (at most four roots), sampled at 720 points;
+  each sign change is closed by bisection to machine precision, and each touching zero (a
+  tangency, no sign change) is found by golden-section search. A line, circle or ellipse
+  with a spline: the same, along each cubic span (a polynomial of degree at most six), at
+  96 samples a span. Two splines: pairs of spans whose control-point boxes overlap are
+  halved until they are a millionth of the sketch's size, and each candidate is finished
+  by Newton's method on the original spans; two spans that touch tangentially are kept
+  where they come within the tolerance. Points within ten times the tolerance (1e-9 of
+  the sketch's size) are one point.
+- **Decision.** Trim and Extend work against every entity in the sketch. Before #214 a
+  sketch with an ellipse or spline in it made Trim and Extend refuse even on a line; now
+  a line or arc is cut by, and extends to, ellipses and splines, and its cut end is held
+  on them by `PointOnCircle` (on the curve, as Coincident is for those kinds).
+- **Decision.** When a trim cuts an entity back to a point that was held on it (trimming
+  the line after the ellipse in statement 40, say), the point becomes the entity's own end
+  and the relation holding it there says nothing; the trim removes it.
+
+### Ellipses
+
+- **Decision.** Trimming a whole ellipse needs two cuts, as a circle does, and turns it
+  into a partial ellipse from the cut after the pick round to the cut before it, on the
+  same centre and axis points. One crossed by nothing is deleted with its points; one
+  crossed once is refused and left alone.
+- **Decision.** The pieces of a partial ellipse (from a middle trim, Trim away inside or
+  Split) are partial ellipses sharing the original's centre and axis points, so they
+  stay on one ellipse with no relation between them. Nothing else is copied to the second
+  piece: the relations a partial ellipse takes (on its centre, axis points and ends) stay
+  on those points, which the pieces share.
+- **Decision.** Extend lengthens a partial ellipse along its ellipse, at the end nearer
+  the pick, to the nearest entity in the way. S80 names only lines and arcs, but a
+  partial ellipse has a natural path as an arc does (S79), and the same rules apply: a
+  whole ellipse has no end to extend. Corner trim works on partial ellipses the same way.
+- **Decision.** Split puts a split point on the partial ellipse at the point of the curve
+  nearest the click; a whole ellipse takes two clicks (S81) and becomes two partial
+  ellipses, the original's id going to the part from the first point counter-clockwise
+  to the second. Deleting a split point whose two partial ellipses share the centre and
+  axis points joins them, and two whose other ends also meet become the whole ellipse.
+- **Decision.** Sketch Fillet and Sketch Chamfer on ellipses are left for later (a fillet
+  circle tangent to an ellipse has no closed form), and refuse with "this tool does not
+  work on ellipses yet".
+
+### Splines
+
+- **Decision (open).** Trim, Extend and Split on a spline itself still refuse ("this tool
+  does not work on splines yet", "a spline cannot be extended"): the sources do not say
+  how a trimmed spline is held, and AnvilCAD's two spline kinds cannot hold an exact piece
+  of themselves (a through-point spline refitted through fewer points changes shape in
+  the cut span; a control point spline with uniform knots cannot hold a partial span).
+  Recorded as an open question in #214. Extend refuses a spline in line with S80.
+
+### Testable statements (editing tools)
+
+40. The line x = 15 crosses the ellipse of radii 30 and 20 about the origin at
+    (15, ±10√3). Trimming the ellipse at a point with x > 15 leaves the partial ellipse
+    from (15, 10√3) round through (−30, 0) to (15, −10√3), its ends held on the line;
+    trimming the line's ends outside closes a profile of area 400π + 150√3 = 1516.445.
+41. Trimming the middle of the upper half of that ellipse between x = −10 and x = 10
+    leaves (30, 0)–(10, 40√2/3) and (−10, 40√2/3)–(−30, 0) on the same centre and axis
+    points.
+42. Trim away inside on that half with boundaries x = ±10 leaves the two pieces of 41;
+    outside leaves (10, 40√2/3)–(−10, 40√2/3).
+43. Splitting the half ellipse puts the split point on the curve nearest the click; deleting
+    it gives back the sketch as it was.
+44. A whole ellipse split at (30, 0) and (−30, 0) is two halves with 7 DOF; deleting a
+    split point gives back the whole ellipse.
+45. The quarter ellipse (30, 0)–(0, 20) extended at its second end to the line x = −15
+    reaches (−15, 10√3).
+46. The line (0, 5)–(10, 5) extended to the 30 by 20 ellipse reaches (15√15/2, 5) and is
+    held on it.
+47. Corner trim of the quarter ellipse and the line (−40, 10)–(−20, 10) meets at
+    (−15√3, 10).
+48. The line y = 15 crosses the control point spline (0, 0), (0, 30), (40, 30), (40, 0)
+    where t = (1 ± 1/√3)/2, x = 40 t² (3 − 2 t); trimming its middle leaves two lines held
+    on the spline.
+49. A circle of radius 25 about the ellipse's centre crosses it where x² = 405 and
+    y² = 220.
 
 ## Other entities (recommend deferring)
 

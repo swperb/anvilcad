@@ -9,6 +9,7 @@ pub mod curve;
 pub mod dimension;
 pub mod ellipse;
 pub mod entities;
+pub mod intersect;
 pub mod regions;
 pub mod sketch;
 pub mod solver;
