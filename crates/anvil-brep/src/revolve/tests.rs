@@ -399,7 +399,7 @@ fn horn_arc_through_its_pole() {
 }
 
 #[test]
-fn pinched_tori_mirror_scale_and_refuse_the_rest() {
+fn pinched_tori_mirror_and_scale() {
     let t = (0.6f64).acos();
     let lemon = turn(&axis_to_axis(-3.0, 5.0), TAU);
     let v = TAU * (236.0 / 3.0 - 75.0 * t);
@@ -410,14 +410,6 @@ fn pinched_tori_mirror_scale_and_refuse_the_rest() {
     measures(&m, v, a);
     let s = crate::scale::scaled(&lemon, DVec3::ZERO, &Frame::world(), [2.0; 3]).expect("scale");
     measures(&s, 8.0 * v, 4.0 * a);
-    // What does not handle a horn or spindle torus yet says so (#196).
-    let unsupported = |r: Result<Vec<Solid>>| matches!(r, Err(KernelError::Unsupported(_)));
-    let apple = turn(&axis_to_axis(3.0, 5.0), TAU);
-    let equator = crate::blend::edge_near(&apple, DVec3::new(8.0, 0.0, 0.0), 1e-6).expect("equator");
-    assert!(unsupported(crate::blend::blend_edge(&apple, equator, crate::blend::Blend::Fillet(0.5), 1, 0)));
-    let grown = crate::offset::offset_faces(&apple, &vec![0.5; apple.faces.len()]);
-    assert!(matches!(grown, Err(KernelError::Unsupported(_))), "{grown:?}");
-    assert!(crate::shell::shell(&apple, &[0], 0.5).is_err());
 }
 
 /// The block from `lo` to `hi`.
@@ -545,4 +537,174 @@ fn pinched_tori_in_booleans() {
     let c = mass::exact_properties(&one(boolean(&lemon, &other, BoolOp::Intersect))).expect("exact");
     assert!(close(u.volume + c.volume, 2.0 * vl, 1e-8), "{} vs {}", u.volume + c.volume, 2.0 * vl);
     assert!(close(u.area + c.area, 2.0 * al, 1e-8), "{} vs {}", u.area + c.area, 2.0 * al);
+}
+
+/// Volume and area of the apple (`major` > 0) or lemon (`major` < 0) of the spindle
+/// torus with middle circle `|major|` and tube `minor`, less what lies within `bore` of
+/// its axis (a bore along it, or 0). In the half-plane through the axis it is the part
+/// of the disc about (`major`, 0) at `rho >= bore`. With `w = rho - major` the volume is
+/// 4 pi times the integral of `(w + major) sqrt(minor^2 - w^2)` from `bore - major` to
+/// `minor`; the tube's area is 4 pi `minor` (`major` C + `minor` sin C) for its angles
+/// up to C = acos((bore - major) / minor) each side, and the bore's 2 pi `bore` times
+/// its length.
+fn spindle_measures(major: f64, minor: f64, bore: f64) -> (f64, f64) {
+    let g = |w: f64| {
+        let root = (minor * minor - w * w).max(0.0).sqrt();
+        -root.powi(3) / 3.0 + major * (0.5 * w * root + 0.5 * minor * minor * (w / minor).asin())
+    };
+    let volume = 4.0 * PI * (g(minor) - g(bore - major));
+    let c = ((bore - major) / minor).acos();
+    let area = 4.0 * PI * minor * (major * c + minor * c.sin()) + TAU * bore * 2.0 * minor * c.sin();
+    (volume, area)
+}
+
+/// Area and first moment about the axis (the integral of the distance from it) of a
+/// region of the half-plane through the axis bounded by straight lines and circular
+/// arcs, counter-clockwise, by Green's theorem: Pappus then gives a turned region's
+/// volume as 2 pi times the moment. An arc is (centre, radius, from angle, to angle).
+enum Piece {
+    Line(DVec2, DVec2),
+    Arc(DVec2, f64, f64, f64),
+}
+
+fn region_moments(pieces: &[Piece]) -> (f64, f64) {
+    let (mut area, mut moment) = (0.0, 0.0);
+    for p in pieces {
+        match *p {
+            Piece::Line(a, b) => {
+                area += 0.5 * a.perp_dot(b);
+                moment += 0.5 * (a.x * a.x + a.x * b.x + b.x * b.x) / 3.0 * (b.y - a.y);
+            }
+            Piece::Arc(c, r, t0, t1) => {
+                let point = |t: f64| (c + DVec2::from_angle(t) * r, DVec2::new(-t.sin(), t.cos()) * r);
+                area += simpson(
+                    |t| {
+                        let (q, d) = point(t);
+                        0.5 * q.perp_dot(d)
+                    },
+                    t0,
+                    t1,
+                    2000,
+                );
+                moment += simpson(
+                    |t| {
+                        let (q, d) = point(t);
+                        0.5 * q.x * q.x * d.y
+                    },
+                    t0,
+                    t1,
+                    2000,
+                );
+            }
+        }
+    }
+    (area, moment)
+}
+
+#[test]
+fn pinched_tori_fillets_and_chamfers() {
+    use crate::blend::{Blend, blend_edge, edge_near};
+    use crate::boolean::{BoolOp, boolean};
+    // The rim of half the lemon (tube 5 about a circle 3 across the axis), the circle of
+    // radius 2 where its flat face y = 0 meets the lemon, rounded and bevelled by 0.3.
+    // In the half-plane through the axis the tool takes the corner between the flat's
+    // line, the lemon's arc and the round's arc (or the bevel's chord); turned, its
+    // area and moment give what goes. The surfaces lost are the flat ring and the band
+    // of the lemon, the one gained the round's band of torus (or the bevel's cone).
+    let lemon = turn(&axis_to_axis(-3.0, 5.0), TAU);
+    let half =
+        one(boolean(&lemon, &block(DVec3::new(-20.0, 0.0, -20.0), DVec3::splat(20.0)), BoolOp::Intersect));
+    let (v, a) = spindle_measures(-3.0, 5.0, 0.0);
+    let (v, a) = (0.5 * v, 0.5 * a + 4.0 * PI);
+    let rim = edge_near(&half, DVec3::new(2.0, 0.0, 0.0), 1e-6).expect("rim");
+    let lemon_band = |t: f64| TAU * 5.0 * (-3.0 * t + 5.0 * t.sin());
+    let centre = DVec2::new(-3.0, 0.0);
+    let close7 = |got: f64, want: f64| close(got, want, 1e-7);
+
+    let r: f64 = 0.3;
+    // The round's centre is r above the flat and 5 - r from the lemon's centre.
+    let c = DVec2::new(-3.0 + ((5.0 - r) * (5.0 - r) - r * r).sqrt(), r);
+    let t = (c - centre).to_angle();
+    let on_lemon = centre + DVec2::from_angle(t) * 5.0;
+    let (from, to) = ((on_lemon - c).to_angle(), -0.5 * PI);
+    let (_, moment) = region_moments(&[
+        Piece::Line(DVec2::new(c.x, 0.0), DVec2::new(2.0, 0.0)),
+        Piece::Arc(centre, 5.0, 0.0, t),
+        Piece::Arc(c, r, from, to),
+    ]);
+    // Clockwise round the round, from the lemon down to the flat.
+    let round = TAU * r * (c.x * (from - to) + r * (from.sin() - to.sin())).abs();
+    let filleted = one(blend_edge(&half, rim, Blend::Fillet(r), 1, 0));
+    let m = mass::exact_properties(&filleted).expect("exact");
+    assert!(close7(m.volume, v - TAU * moment), "{} vs {}", m.volume, v - TAU * moment);
+    let want = a - PI * (4.0 - c.x * c.x) - lemon_band(t) + round;
+    assert!(close7(m.area, want), "{} vs {want}", m.area);
+    assert!(close(volume(&filleted), m.volume, 1e-3));
+
+    // The bevel sets back 0.3 from the edge on each face, measured straight.
+    let t = 2.0 * (0.03f64).asin();
+    let on_lemon = centre + DVec2::from_angle(t) * 5.0;
+    let flat = DVec2::new(1.7, 0.0);
+    let (_, moment) = region_moments(&[
+        Piece::Line(flat, DVec2::new(2.0, 0.0)),
+        Piece::Arc(centre, 5.0, 0.0, t),
+        Piece::Line(on_lemon, flat),
+    ]);
+    let cone = PI * (on_lemon.x + flat.x) * (on_lemon - flat).length();
+    let bevelled = one(blend_edge(&half, rim, Blend::Chamfer(0.3), 1, 0));
+    let m = mass::exact_properties(&bevelled).expect("exact");
+    assert!(close7(m.volume, v - TAU * moment), "{} vs {}", m.volume, v - TAU * moment);
+    let want = a - PI * (4.0 - 1.7 * 1.7) - lemon_band(t) + cone;
+    assert!(close7(m.area, want), "{} vs {want}", m.area);
+}
+
+#[test]
+fn pinched_tori_offsets_and_shells() {
+    use crate::boolean::{BoolOp, boolean};
+    let lemon = turn(&axis_to_axis(-3.0, 5.0), TAU);
+    let apple = turn(&axis_to_axis(3.0, 5.0), TAU);
+    let horn = turn(&region(&[Loop2::new(vec![Segment::circle(DVec2::new(5.0, 0.0), 5.0)])]), TAU);
+    let offset = |s: &Solid, d: f64| crate::offset::offset_faces(s, &vec![d; s.faces.len()]);
+    let check_measures = |s: &Solid, (v, a): (f64, f64)| measures(s, v, a);
+
+    // Every point of a tube is its radius from the tube's middle circle, so the faces
+    // move onto the tube about the same circle, the pole sliding along the axis: an
+    // apple or a horn grows into a larger apple, a lemon shrinks into a smaller lemon.
+    check_measures(&offset(&apple, 0.5).expect("apple grown"), spindle_measures(3.0, 5.5, 0.0));
+    check_measures(&offset(&horn, 0.5).expect("horn grown"), spindle_measures(5.0, 5.5, 0.0));
+    check_measures(&offset(&lemon, -0.5).expect("lemon shrunk"), spindle_measures(-3.0, 4.5, 0.0));
+    // Down to just above where the tips would meet; the rim's circle is then 0.5 across.
+    check_measures(&offset(&lemon, -1.5).expect("lemon shrunk far"), spindle_measures(-3.0, 3.5, 0.0));
+    // Clear of the poles (drilled through them) either way, the bore widening as the tube
+    // shrinks.
+    let drilled = one(boolean(&apple, &rod(DVec3::ZERO, DVec3::Y, 1.0), BoolOp::Subtract));
+    check_measures(&offset(&drilled, 0.5).expect("grown"), spindle_measures(3.0, 5.5, 0.5));
+    check_measures(&offset(&drilled, -0.5).expect("shrunk"), spindle_measures(3.0, 4.5, 1.5));
+    check_measures(&offset(&drilled, -1.5).expect("shrunk far"), spindle_measures(3.0, 3.5, 2.5));
+
+    // A sealed shell of the lemon: the lemon less the lemon shrunk by the wall.
+    let shelled = crate::shell::shell(&lemon, &[], 0.5).expect("shell");
+    assert_eq!(shelled.len(), 1);
+    let (outer, inner) = (spindle_measures(-3.0, 5.0, 0.0), spindle_measures(-3.0, 4.5, 0.0));
+    let m = mass::exact_properties(&shelled[0]).expect("exact");
+    assert!(close(m.volume, outer.0 - inner.0, 1e-8), "{} vs {}", m.volume, outer.0 - inner.0);
+    assert!(close(m.area, outer.1 + inner.1, 1e-8), "{} vs {}", m.area, outer.1 + inner.1);
+    // And of the drilled apple: its wall 0.5 inside the tube and outside the bore.
+    let shelled = crate::shell::shell(&drilled, &[], 0.5).expect("shell");
+    let (outer, inner) = (spindle_measures(3.0, 5.0, 1.0), spindle_measures(3.0, 4.5, 1.5));
+    let m = mass::exact_properties(&shelled[0]).expect("exact");
+    assert!(close(m.volume, outer.0 - inner.0, 1e-8), "{} vs {}", m.volume, outer.0 - inner.0);
+    assert!(close(m.area, outer.1 + inner.1, 1e-8), "{} vs {}", m.area, outer.1 + inner.1);
+
+    // The other ways the pole would round over into a ball about it, a new face: an apple
+    // or horn shrinking (their poles are dimples), a lemon growing (its tips are points).
+    // A tube shrunk to its middle circle would leave the axis. All are refused, and so
+    // are shells that need them.
+    let unsupported = |r: Result<Solid>| matches!(r, Err(KernelError::Unsupported(_)));
+    assert!(unsupported(offset(&apple, -0.5)));
+    assert!(unsupported(offset(&horn, -0.5)));
+    assert!(unsupported(offset(&lemon, 0.5)));
+    assert!(unsupported(offset(&lemon, -2.0)));
+    assert!(unsupported(offset(&drilled, -2.0)));
+    assert!(crate::shell::shell(&apple, &[], 0.5).is_err());
 }
