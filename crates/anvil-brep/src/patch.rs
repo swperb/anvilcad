@@ -319,6 +319,40 @@ impl SplineSurface {
         )
     }
 
+    /// Like [`Self::partials`], but second-order one-sided differences at the open edges,
+    /// so the tangents there are as good as inside. (Changing [`Self::partials`] itself
+    /// upset a boolean on an imported freeform part, NIST's FTC 07, so the booleans and
+    /// layouts keep the first-order ones.)
+    pub fn partials_precise(&self, st: DVec2) -> (DVec3, DVec3) {
+        let ((s0, s1), (t0, t1)) = self.domain();
+        let (hs, ht) = ((s1 - s0) * 1e-6, (t1 - t0) * 1e-6);
+        // Points across a closed direction's seam are taken round it, so differences there
+        // stay central (one-sided ones would tilt the tangents at the seam).
+        let at = |q: DVec2| self.eval_st(self.keep_in_closed(q));
+        // Within the domain, one-sided at its open edges; past them, on the extrapolated
+        // patch; round a closed direction, central. A first-order one-sided difference
+        // tilts the tangent by about h times the curvature, which moves the foot of a
+        // point a distance d off the patch by d times that: about 1e-6 for a ball of
+        // radius 1 rolling across a patch's edge (#218).
+        let d = |x: f64, h: f64, lo: f64, hi: f64, closed: bool, step: DVec2| {
+            let p = |k: f64| at(st + step * (k * h));
+            if closed || x < lo || x > hi || (x - h >= lo && x + h <= hi) {
+                (p(1.0) - p(-1.0)) / (2.0 * h)
+            } else if x - h < lo {
+                (p(1.0) * 4.0 - p(0.0) * 3.0 - p(2.0)) / (2.0 * h)
+            } else {
+                (p(0.0) * 3.0 - p(-1.0) * 4.0 + p(-2.0)) / (2.0 * h)
+            }
+        };
+        (d(st.x, hs, s0, s1, self.closed.0, DVec2::X), d(st.y, ht, t0, t1, self.closed.1, DVec2::Y))
+    }
+
+    /// The natural normal at (s, t) from [`Self::partials_precise`].
+    pub fn normal_precise(&self, st: DVec2) -> DVec3 {
+        let (a, b) = self.partials_precise(st);
+        a.cross(b).try_normalize().unwrap_or_else(|| self.normal_st(st))
+    }
+
     /// The natural normal (along ds x dt) at (s, t). Where the patch pinches to a point
     /// the derivatives vanish, so the normal comes from a step inside.
     pub fn normal_st(&self, st: DVec2) -> DVec3 {
@@ -443,6 +477,68 @@ impl SplineSurface {
             let done = (next - st).length() < 1e-15 * (s1 - s0 + t1 - t0);
             st = next;
             err = e;
+            if done {
+                break;
+            }
+        }
+        st
+    }
+
+    /// Like [`Self::closest_beyond`], with the foot then polished by Newton's method on
+    /// the first-order condition, with [`Self::partials_precise`] (the offset square to both tangents) rather than on the
+    /// distance. Near the answer the distance changes only to second order, below its
+    /// rounding, so a search that waits for it to fall stops with the parameters still
+    /// off by about the square root of the rounding: a foot about 1e-8 off for a point 1
+    /// off the patch, and more where the patch is concave, as Gauss-Newton converges
+    /// slowly there. That is too rough for a rolling ball's sections, whose rates are
+    /// taken by differences (#218).
+    pub fn closest_precise(&self, p: DVec3) -> DVec2 {
+        let mut st = self.closest_beyond(p);
+        let ((s0, s1), (t0, t1)) = self.domain();
+        let (hs, ht) = ((s1 - s0) * 1e-4, (t1 - t0) * 1e-4);
+        let grad = |st: DVec2| {
+            let f = self.eval_st(st) - p;
+            let (a, b) = self.partials_precise(st);
+            (DVec2::new(a.dot(f), b.dot(f)), a, b, f)
+        };
+        let (mut g, mut a, mut b, mut f) = grad(st);
+        for _ in 0..8 {
+            // The Hessian of half the squared distance: the tangents' products plus the
+            // offset dotted with the second derivatives (by differences of the point).
+            let e = |d: DVec2| self.eval_st(self.keep_in_closed(st + d));
+            let x0 = self.eval_st(st);
+            let ss = (e(DVec2::new(hs, 0.0)) - x0 * 2.0 + e(DVec2::new(-hs, 0.0))) / (hs * hs);
+            let tt = (e(DVec2::new(0.0, ht)) - x0 * 2.0 + e(DVec2::new(0.0, -ht))) / (ht * ht);
+            let st_ = (e(DVec2::new(hs, ht)) - e(DVec2::new(hs, -ht)) - e(DVec2::new(-hs, ht))
+                + e(DVec2::new(-hs, -ht)))
+                / (4.0 * hs * ht);
+            let (h11, h12, h22) = (a.dot(a) + f.dot(ss), a.dot(b) + f.dot(st_), b.dot(b) + f.dot(tt));
+            let det = h11 * h22 - h12 * h12;
+            if !(det > 1e-300 && h11 > 0.0) {
+                break;
+            }
+            let step = DVec2::new((h22 * g.x - h12 * g.y) / det, (h11 * g.y - h12 * g.x) / det);
+            // No further past an open edge than [`Self::beyond`] goes.
+            let next = self.keep_in_closed(st - step);
+            let next = DVec2::new(
+                if self.closed.0 {
+                    next.x
+                } else {
+                    next.x.clamp(s0 - 0.05 * (s1 - s0), s1 + 0.05 * (s1 - s0))
+                },
+                if self.closed.1 {
+                    next.y
+                } else {
+                    next.y.clamp(t0 - 0.05 * (t1 - t0), t1 + 0.05 * (t1 - t0))
+                },
+            );
+            let (g2, a2, b2, f2) = grad(next);
+            // Only a step that brings the first-order condition closer to zero.
+            if g2.length() >= g.length() || g2.is_nan() {
+                break;
+            }
+            let done = step.length() < 1e-14 * (s1 - s0 + t1 - t0);
+            (st, g, a, b, f) = (next, g2, a2, b2, f2);
             if done {
                 break;
             }

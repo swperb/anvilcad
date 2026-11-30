@@ -37,6 +37,21 @@ pub type Tool = (Solid, bool, Vec<(usize, usize)>);
 /// Most sections along one edge.
 const MAX_SECTIONS: usize = 4000;
 
+/// How many splits in a row an interval's error may stall before the round is refused.
+const STALLS: u32 = 3;
+
+/// The stall count of an interval of width `dt` (in legs) whose error is `err`, split
+/// from one whose error was `parent` and whose count was `strikes`. Halving an interval
+/// divides a smooth round's error by about 16 (the cubic between sections is good to
+/// the fourth power of their spacing), and by 2 to 4 where the edge or a face is only
+/// once or twice differentiable. One whose error falls by less than that, once the
+/// intervals are short, has stalled: it is at the sections' noise and halving it again
+/// will not help (#218, where the refinement ran for 90 s at such intervals before
+/// reaching [`MAX_SECTIONS`]). A few stalls in a row refuse the round at once.
+fn stalls(parent: f64, err: f64, dt: f64, strikes: u32) -> u32 {
+    if dt <= 1.0 / 64.0 && err > 0.7 * parent { strikes + 1 } else { 0 }
+}
+
 fn refuse<T>(msg: impl Into<String>) -> Result<T> {
     Err(KernelError::Unsupported(msg.into()))
 }
@@ -46,8 +61,8 @@ fn outside(face: &Face, x: DVec3) -> f64 {
     let d = match &face.surface {
         Surface::BSpline(sp) => {
             // On the patch extended a little past its edges, where an edge's end lies.
-            let st = sp.closest_beyond(x);
-            (x - sp.eval_st(st)).dot(sp.normal_st(st))
+            let st = sp.closest_precise(x);
+            (x - sp.eval_st(st)).dot(sp.normal_precise(st))
         }
         s => crate::freeform::signed(s, x),
     };
@@ -58,8 +73,8 @@ fn outside(face: &Face, x: DVec3) -> f64 {
 fn foot(face: &Face, x: DVec3) -> (DVec3, DVec3) {
     match &face.surface {
         Surface::BSpline(sp) => {
-            let st = sp.closest_beyond(x);
-            let n = sp.normal_st(st);
+            let st = sp.closest_precise(x);
+            let n = sp.normal_precise(st);
             (sp.eval_st(st), if face.reversed { -n } else { n })
         }
         _ => {
@@ -756,10 +771,10 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
     // as they are, so each pass checks only the new ones (rechecking every interval each
     // pass made a long run's refinement quadratic).
     let mut fits = vec![false; ts.len() - 1];
+    // For an interval just made by a split: its parent's error, and for how many splits
+    // in a row the error has stalled (see [`stalls`]).
+    let mut born: Vec<Option<(f64, u32)>> = vec![None; fits.len()];
     loop {
-        if ts.len() > MAX_SECTIONS {
-            return refuse("a rolling-ball fillet needs too many sections");
-        }
         // Check each interval's middle against the exact section; one that is off by
         // more than FIT is split there.
         let mut split = vec![false; fits.len()];
@@ -799,9 +814,19 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
                 err = err.max(((arc_mid - exact.centre).length() - radius).abs());
             }
             if err > FIT {
+                let strikes = born[k].map_or(0, |(parent, strikes)| stalls(parent, err, dt, strikes));
+                if strikes >= STALLS {
+                    return refuse(
+                        "a rolling-ball fillet cannot follow this edge: its sections stop \
+                         converging (a face along the edge may not be smooth there). Try a \
+                         chamfer instead",
+                    );
+                }
+                born[k] = Some((err, strikes));
                 split[k] = true;
             } else {
                 fits[k] = true;
+                born[k] = None;
             }
         }
         if !split.contains(&true) {
@@ -811,9 +836,17 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
             contacts.dedup();
             return build(&roller, &ts, &sections, &rates, convex, closed, tag_base, &contacts);
         }
+        // Refused before the sections are solved, which is most of the work.
+        if ts.len() + split.iter().filter(|x| **x).count() > MAX_SECTIONS {
+            return refuse(
+                "a rolling-ball fillet needs too many sections: the edge is too long or too \
+                 curved for this radius to follow in one round. Split the edge, or use a \
+                 chamfer",
+            );
+        }
         let n = ts.len();
-        let (mut ts2, mut cached, mut fits2) =
-            (Vec::with_capacity(2 * n), Vec::with_capacity(2 * n), Vec::with_capacity(2 * n));
+        let (mut ts2, mut cached, mut fits2, mut born2) =
+            (Vec::with_capacity(2 * n), Vec::with_capacity(2 * n), Vec::with_capacity(2 * n), Vec::new());
         for k in 0..n {
             ts2.push(ts[k]);
             cached.push(Some((sections[k], rates[k])));
@@ -822,8 +855,10 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
                 ts2.push(0.5 * (ts[k] + ts[k + 1]));
                 cached.push(None);
                 fits2.extend([false, false]);
+                born2.extend([born[k], born[k]]);
             } else {
                 fits2.push(*fit);
+                born2.push(None);
             }
         }
         // Every section is solved again, each from its neighbour: one solved from a guess
@@ -853,7 +888,7 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
             *last = first;
         }
         let sections2 = fresh;
-        (ts, sections, rates, fits) = (ts2, sections2, rates2, fits2);
+        (ts, sections, rates, fits, born) = (ts2, sections2, rates2, fits2, born2);
     }
 }
 
