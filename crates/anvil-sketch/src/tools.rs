@@ -90,7 +90,7 @@ fn ends_of(g: &Geom) -> Option<(PointId, PointId)> {
     match *g {
         Geom::Line { a, b } | Geom::Arc { a, b, .. } | Geom::EllipseArc { a, b, .. } => Some((a, b)),
         Geom::Spline { ref pts, .. } | Geom::ControlSpline { ref pts } => Some((*pts.first()?, *pts.last()?)),
-        Geom::Circle { .. } | Geom::Ellipse { .. } => None,
+        Geom::Circle { .. } | Geom::Ellipse { .. } | Geom::Text { .. } => None,
     }
 }
 
@@ -110,7 +110,7 @@ fn set_end(g: &mut Geom, old: PointId, new: PointId) {
                 *last = new;
             }
         }
-        Geom::Circle { .. } | Geom::Ellipse { .. } => {}
+        Geom::Circle { .. } | Geom::Ellipse { .. } | Geom::Text { .. } => {}
     }
 }
 
@@ -155,6 +155,7 @@ impl Sketch {
             Some(en) if en.is_spline() => {
                 Err(SketchError::Unsupported("this tool does not work on splines yet"))
             }
+            Some(en) if en.is_text() => Err(SketchError::Unsupported("this tool does not work on text")),
             Some(_) => Curve2::of(self, e).ok_or(SketchError::Missing),
         }
     }
@@ -167,6 +168,7 @@ impl Sketch {
             Some(en) if en.is_spline() => {
                 Err(SketchError::Unsupported("this tool does not work on splines yet"))
             }
+            Some(en) if en.is_text() => Err(SketchError::Unsupported("this tool does not work on text")),
             Some(_) => Path2::of(self, e).ok_or(SketchError::Degenerate),
         }
     }

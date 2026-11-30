@@ -17,6 +17,7 @@ use anvil_sketch::entities::{
     three_point_arc, PolygonCircle, RectConstruction, RectOptions, SlotLength, SlotOptions, TangentZone,
     POLYGON_SIDES,
 };
+use anvil_sketch::text::{self, SketchText, TextAlign};
 use anvil_sketch::tools::{ChamferKind, FilletOptions, TrimOptions};
 use anvil_sketch::transform::{
     CapEnds, CircularPattern, LinearPattern, OffsetOptions, Transform2, TransformOptions,
@@ -52,6 +53,7 @@ pub enum Tool {
     TangentArc,
     Arc3,
     Point,
+    Text,
     Dimension,
     Fillet,
     Chamfer,
@@ -94,6 +96,7 @@ impl Tool {
             Tool::TangentArc => "Tangent Arc",
             Tool::Arc3 => "3 Point Arc",
             Tool::Point => "Point",
+            Tool::Text => "Text",
             Tool::Dimension => "Dimension",
             Tool::Fillet => "Sketch Fillet",
             Tool::Chamfer => "Sketch Chamfer",
@@ -219,6 +222,7 @@ impl Tool {
             (Tool::Extend, _) => "Click a line, arc or partial ellipse near the end to extend.",
             (Tool::Split, _) => "Click a curve where it should split (two clicks on a circle or ellipse).",
             (Tool::Mirror, _) => "Select the entities to mirror, then the mirror line last.",
+            (Tool::Text, _) => "Type the text below, then click where its baseline starts.",
             (t, _) if t.uses_selection() => "Select the entities, set the options, then Apply.",
             _ => "",
         }
@@ -227,7 +231,7 @@ impl Tool {
 
 /// The toolbar families: one button per family shows the last tool used in it
 /// (sketch-entities.md, "Tool families and the property panel", Decision).
-pub const DRAW_FAMILIES: [&[Tool]; 9] = [
+pub const DRAW_FAMILIES: [&[Tool]; 10] = [
     &[Tool::Line, Tool::Centerline],
     &[
         Tool::Rectangle,
@@ -243,6 +247,7 @@ pub const DRAW_FAMILIES: [&[Tool]; 9] = [
     &[Tool::Ellipse, Tool::PartialEllipse],
     &[Tool::Spline, Tool::ControlSpline],
     &[Tool::Point],
+    &[Tool::Text],
 ];
 
 /// The editing tool families.
@@ -325,6 +330,8 @@ pub struct ToolParams {
     pub copies: u32,
     pub copy: bool,
     pub keep_relations: bool,
+    /// The next text the Text tool places.
+    pub text: SketchText,
 }
 
 impl Default for ToolParams {
@@ -354,6 +361,7 @@ impl Default for ToolParams {
             copies: 1,
             copy: false,
             keep_relations: false,
+            text: SketchText::new("Text", text::OUTLINE_FONT, 5.0),
         }
     }
 }
@@ -406,6 +414,11 @@ pub struct SketchSession {
     swept_last: Option<f64>,
     shift_held: bool,
     ctrl_held: bool,
+    /// A text field in the panel has the keyboard, so edits made while typing count as
+    /// one change for undo.
+    pub typing: bool,
+    /// From the pointer to a dragged text's anchor, held while it is dragged.
+    drag_offset: Vec2,
 }
 
 /// What a frame of interaction did.
@@ -462,6 +475,8 @@ impl SketchSession {
             swept_last: None,
             shift_held: false,
             ctrl_held: false,
+            typing: false,
+            drag_offset: Vec2::ZERO,
         }
     }
 
@@ -734,7 +749,8 @@ impl SketchSession {
         rect: Rect,
         ctx: &egui::Context,
     ) -> Outcome {
-        let mut out = Outcome::default();
+        // While text is being typed, its edits are one change for undo.
+        let mut out = Outcome { dragging: self.typing, ..Outcome::default() };
         let radius = self.pick_px / cam.pixels_per_unit(rect);
         let hover_screen = resp.hover_pos();
         self.mouse = hover_screen.and_then(|s| self.to_sketch(cam, rect, s));
@@ -803,6 +819,11 @@ impl SketchSession {
                         Some(SkSel::Point(ORIGIN)) => None,
                         other => other,
                     };
+                    if let Some(SkSel::Entity(e)) = self.dragging {
+                        if let Some(Geom::Text { at, .. }) = sf.sketch.entities.get(e).map(|x| &x.geom) {
+                            self.drag_offset = sf.sketch.pos(*at) - p;
+                        }
+                    }
                 }
             }
             if let Some(d) = self.dragging {
@@ -810,6 +831,14 @@ impl SketchSession {
                     match d {
                         SkSel::Point(p) => {
                             self.status = sf.sketch.drag_point(p, mouse);
+                        }
+                        // Dragging text moves its anchor, as far as its relations allow.
+                        SkSel::Entity(e) if sf.sketch.entities.get(e).is_some_and(|x| x.is_text()) => {
+                            if let Some(Geom::Text { at, .. }) =
+                                sf.sketch.entities.get(e).map(|x| x.geom.clone())
+                            {
+                                self.status = sf.sketch.drag_point(at, mouse + self.drag_offset);
+                            }
                         }
                         SkSel::Entity(e) => {
                             if let Some(Geom::Circle { c, .. }) =
@@ -1028,6 +1057,24 @@ impl SketchSession {
                     modified = self.finish_spline(sf);
                 } else {
                     self.pending.push(c);
+                }
+            }
+            Tool::Text => {
+                // The text's anchor: an existing point when the click is on one, so the
+                // text follows it (sketch-entities.md, "Text").
+                if let Err(e) = self.params.text.check() {
+                    self.notice = Some(sentence(&e.to_string()));
+                } else {
+                    let c = self.snap(sk, mouse, radius);
+                    let at = Self::point_for(sk, c);
+                    if c.snap.is_none() {
+                        Self::infer_point(sk, &c, at);
+                    }
+                    let e = sk.add_entity(Geom::Text { at, text: self.params.text.clone() });
+                    // Hand over to Select with the new text selected, so the panel edits it.
+                    self.set_tool(Tool::Select);
+                    self.selection = vec![SkSel::Entity(e)];
+                    modified = true;
                 }
             }
             Tool::Point => {
@@ -1598,8 +1645,27 @@ impl SketchSession {
                 ui.add(egui::DragValue::new(v).speed(speed).max_decimals(3));
             });
         };
+        self.typing = false;
+        // The selected text, edited in place.
+        if self.tool == Tool::Select {
+            if let [SkSel::Entity(e)] = self.selection[..] {
+                if let Some(Geom::Text { at, text }) = sf.sketch.entities.get_mut(e).map(|x| &mut x.geom) {
+                    let at = *at;
+                    let (edited, typing) = text_ui(ui, text);
+                    self.typing = typing;
+                    let text = text.clone();
+                    text_problem(ui, &text, sf.sketch.pos(at));
+                    changed |= edited;
+                }
+            }
+        }
         let p = &mut self.params;
         match self.tool {
+            Tool::Text => {
+                let (_, typing) = text_ui(ui, &mut p.text);
+                self.typing = typing;
+                text_problem(ui, &p.text, Vec2::ZERO);
+            }
             Tool::Line | Tool::Centerline | Tool::Rectangle | Tool::Point | Tool::Circle | Tool::Arc => {
                 ui.checkbox(&mut p.inference, "Automatic relations (hold Ctrl to skip)");
             }
@@ -1897,11 +1963,12 @@ impl SketchSession {
         let radius = self.pick_px / cam.pixels_per_unit(rect);
         let new_entities = |tmp: &Sketch, first: usize| {
             for e in first..tmp.entities.len() {
-                let pts = entity_polyline(tmp, e, &to);
-                if tmp.entities[e].construction {
-                    painter.extend(Shape::dashed_line(&pts, preview, 6.0, 4.0));
-                } else {
-                    painter.add(Shape::line(pts, preview));
+                for pts in entity_polylines(tmp, e, &to) {
+                    if tmp.entities[e].construction {
+                        painter.extend(Shape::dashed_line(&pts, preview, 6.0, 4.0));
+                    } else {
+                        painter.add(Shape::line(pts, preview));
+                    }
                 }
             }
         };
@@ -2064,7 +2131,28 @@ fn is_virtual_sharp(sk: &Sketch, p: PointId) -> bool {
         >= 2
 }
 
-/// The screen polyline of one entity.
+/// The screen polylines of one entity: one for a curve, one per outline for text.
+fn entity_polylines(sk: &Sketch, e: EntityId, to: &dyn Fn(Vec2) -> Pos2) -> Vec<Vec<Pos2>> {
+    if let Geom::Text { at, text } = &sk.entities[e].geom {
+        // Text that cannot be laid out shows nothing but its anchor; the panel says why.
+        let Ok(l) = text::layout(text, sk.pos(*at), 0) else { return Vec::new() };
+        let tol = 0.002 * text.height;
+        return l
+            .loops
+            .iter()
+            .map(|lp| {
+                let mut pts: Vec<Pos2> = lp.polyline(tol).into_iter().map(to).collect();
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
+                }
+                pts
+            })
+            .collect();
+    }
+    vec![entity_polyline(sk, e, to)]
+}
+
+/// The screen polyline of one curve entity.
 fn entity_polyline(sk: &Sketch, e: EntityId, to: &dyn Fn(Vec2) -> Pos2) -> Vec<Pos2> {
     match sk.entities[e].geom {
         Geom::Line { a, b } => vec![to(sk.pos(a)), to(sk.pos(b))],
@@ -2093,6 +2181,8 @@ fn entity_polyline(sk: &Sketch, e: EntityId, to: &dyn Fn(Vec2) -> Pos2) -> Vec<P
             Some(sp) => sp.polyline(32).into_iter().map(to).collect(),
             None => Vec::new(),
         },
+        // Drawn by `entity_polylines`.
+        Geom::Text { .. } => Vec::new(),
     }
 }
 
@@ -2125,12 +2215,13 @@ pub fn draw_sketch_geometry(
 ) {
     let to = |p: Vec2| cam.project(frame.to_world(p), rect);
     for (ei, e) in sk.entities.iter().enumerate() {
-        let pts = entity_polyline(sk, ei, &to);
         let stroke = Stroke::new(width, color(ei));
-        if e.construction {
-            painter.extend(Shape::dashed_line(&pts, stroke, 8.0, 5.0));
-        } else {
-            painter.add(Shape::line(pts, stroke));
+        for pts in entity_polylines(sk, ei, &to) {
+            if e.construction {
+                painter.extend(Shape::dashed_line(&pts, stroke, 8.0, 5.0));
+            } else {
+                painter.add(Shape::line(pts, stroke));
+            }
         }
     }
 }
@@ -2368,4 +2459,98 @@ pub fn format_num(v: f64) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// The text settings in the sketch panel (sketch-entities.md, "Text"). Returns whether
+/// anything changed and whether the text box has the keyboard.
+fn text_ui(ui: &mut egui::Ui, t: &mut SketchText) -> (bool, bool) {
+    let mut changed = false;
+    ui.label("Text");
+    let r = ui.add(egui::TextEdit::multiline(&mut t.text).desired_rows(2).desired_width(f32::INFINITY));
+    changed |= r.changed();
+    let typing = r.has_focus();
+    ui.horizontal(|ui| {
+        ui.label("Font");
+        egui::ComboBox::from_id_salt("sketch_text_font").selected_text(t.font.as_str()).show_ui(ui, |ui| {
+            for f in text::FONTS {
+                let label = if f == text::STROKE_FONT { format!("{f} (single line)") } else { f.to_string() };
+                if ui.selectable_label(t.font == f, label).clicked() && t.font != f {
+                    t.font = f.to_string();
+                    if t.is_single_line() && !(t.stroke > 0.0 && t.stroke < t.height) {
+                        t.stroke = 0.1 * t.height;
+                    }
+                    changed = true;
+                }
+            }
+        });
+    });
+    let mut num = |ui: &mut egui::Ui,
+                   label: &str,
+                   v: &mut f64,
+                   speed: f64,
+                   range: std::ops::RangeInclusive<f64>,
+                   unit: &str| {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            changed |= ui
+                .add(egui::DragValue::new(v).speed(speed).range(range).max_decimals(3).suffix(unit))
+                .changed();
+        });
+    };
+    num(ui, "Height", &mut t.height, 0.1, 0.01..=text::MAX_HEIGHT, " mm");
+    if t.is_single_line() {
+        let most = (t.height * 0.99).max(0.001);
+        num(ui, "Stroke width", &mut t.stroke, 0.01, 0.001..=most, " mm");
+    }
+    num(ui, "Angle", &mut t.angle, 0.5, -360.0..=360.0, "°");
+    // Width and spacing are shown as percentages, as users type them.
+    let mut pct = |ui: &mut egui::Ui, label: &str, v: &mut f64, range: (f64, f64)| {
+        let mut shown = *v * 100.0;
+        ui.horizontal(|ui| {
+            ui.label(label);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut shown)
+                        .speed(1.0)
+                        .range(range.0 * 100.0..=range.1 * 100.0)
+                        .max_decimals(1)
+                        .suffix(" %"),
+                )
+                .changed()
+            {
+                *v = shown / 100.0;
+                changed = true;
+            }
+        });
+    };
+    pct(ui, "Width", &mut t.width, text::WIDTH_RANGE);
+    pct(ui, "Spacing", &mut t.spacing, text::SPACING_RANGE);
+    ui.horizontal(|ui| {
+        ui.label("Align");
+        for (a, name) in
+            [(TextAlign::Left, "Left"), (TextAlign::Center, "Center"), (TextAlign::Right, "Right")]
+        {
+            changed |= ui.radio_value(&mut t.align, a, name).changed();
+        }
+    });
+    changed |= ui.checkbox(&mut t.mirror, "Mirror (reads from the other side)").changed();
+    (changed, typing)
+}
+
+/// Says in the panel why text cannot be made into outlines, if it cannot.
+fn text_problem(ui: &mut egui::Ui, t: &SketchText, at: Vec2) {
+    if let Err(e) = text::layout(t, at, 0) {
+        ui.colored_label(Color32::from_rgb(200, 90, 20), sentence(&e.to_string()));
+    }
+}
+
+/// A message as a sentence: a capital first letter and a full stop.
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    let mut out: String = c.next().map(|f| f.to_uppercase().collect()).unwrap_or_default();
+    out.push_str(c.as_str());
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
 }

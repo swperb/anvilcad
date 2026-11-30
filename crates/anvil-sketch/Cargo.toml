@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 anvil-kernel.workspace = true
+# Font parsing for sketch text (MIT OR Apache-2.0).
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -5117,7 +5117,7 @@ fn default_near_sink(h: &HoleFeature) -> Option<hole::Sink> {
 }
 
 /// The sketch tools, in the order the sketch panel lists them.
-const SKETCH_TOOLS: [Tool; 37] = [
+const SKETCH_TOOLS: [Tool; 38] = [
     Tool::Select,
     Tool::Line,
     Tool::Centerline,
@@ -5141,6 +5141,7 @@ const SKETCH_TOOLS: [Tool; 37] = [
     Tool::TangentArc,
     Tool::Arc3,
     Tool::Point,
+    Tool::Text,
     Tool::Dimension,
     Tool::Fillet,
     Tool::Chamfer,
@@ -5182,6 +5183,7 @@ fn tool_icon(t: Tool) -> Icon {
         Tool::TangentArc => Icon::TangentArc,
         Tool::Arc3 => Icon::Arc3,
         Tool::Point => Icon::Point,
+        Tool::Text => Icon::Text,
         Tool::Dimension => Icon::Dimension,
         Tool::Fillet => Icon::SketchFillet,
         Tool::Chamfer => Icon::SketchChamfer,
@@ -5596,6 +5598,44 @@ mod ui_tests {
         assert_eq!(hole::positions(&h.app.doc.sketch(hf.sketch).unwrap().sketch).len(), 2);
         let v = h.app.state.body.mass_properties().volume;
         assert!((v - (full - 2.0 * one)).abs() / full < 1e-3, "{v}");
+    }
+
+    /// Issue #62: the Text tool places text where it is clicked, hands over to Select
+    /// with the text selected, the text drags by its anchor, and undo takes it away.
+    #[test]
+    fn text_tool_places_drags_and_undoes() {
+        let mut h = Harness::new();
+        new_sketch(&mut h);
+        h.tool(Tool::Text);
+        h.session().params.text =
+            anvil_sketch::text::SketchText::new("AB", anvil_sketch::text::OUTLINE_FONT, 10.0);
+        h.click_at(5.0, 5.0);
+        let (e, at) = {
+            let sk = h.sketch();
+            assert_eq!(sk.entities.len(), 1);
+            let Geom::Text { at, text } = &sk.entities[0].geom else { panic!("not text") };
+            assert_eq!(text.text, "AB");
+            (0, *at)
+        };
+        assert!((h.sketch().pos(at) - v2(5.0, 5.0)).length() < 0.5, "{:?}", h.sketch().pos(at));
+        assert_eq!(h.session().tool, Tool::Select);
+        assert_eq!(h.session().selection, vec![SkSel::Entity(e)]);
+        assert_eq!(h.sketch().profiles().expect("text profiles").len(), 2);
+
+        // Drag from inside the letters: the anchor follows the pointer.
+        let before = h.sketch().pos(at);
+        let (from, to) =
+            (h.screen(before.x + 3.0, before.y + 4.0), h.screen(before.x + 13.0, before.y + 4.0));
+        h.drag(from, to);
+        let after = h.sketch().pos(at);
+        assert!((after - before - v2(10.0, 0.0)).length() < 0.5, "{before:?} -> {after:?}");
+
+        h.app.undo();
+        h.step(vec![]);
+        assert!((h.sketch().pos(at) - before).length() < 1e-9, "undo takes the drag back");
+        h.app.undo();
+        h.step(vec![]);
+        assert!(h.sketch().entities.is_empty(), "undo takes the text away");
     }
 
     #[test]

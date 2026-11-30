@@ -294,6 +294,8 @@ pub struct SketchSpec {
     pub control_splines: Vec<Vec<[f64; 2]>>,
     /// Free points, such as where holes go: x, y.
     pub points: Vec<[f64; 2]>,
+    /// Text: its anchor x, y and what it says and how.
+    pub texts: Vec<([f64; 2], anvil_sketch::text::SketchText)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1315,6 +1317,11 @@ fn read_sketch(t: &Table) -> Result<SketchSpec, String> {
             s.points.push(numbers(&p.map_err(lua_err)?, "anvil.sketch points: {{x, y}, ...}")?);
         }
     }
+    if let Some(texts) = t.get::<Option<Table>>("texts").map_err(lua_err)? {
+        for x in texts.sequence_values::<Table>() {
+            s.texts.push(read_text(&x.map_err(lua_err)?)?);
+        }
+    }
     if s.rects.is_empty()
         && s.circles.is_empty()
         && s.polylines.is_empty()
@@ -1324,13 +1331,52 @@ fn read_sketch(t: &Table) -> Result<SketchSpec, String> {
         && s.splines.is_empty()
         && s.control_splines.is_empty()
         && s.points.is_empty()
+        && s.texts.is_empty()
     {
         return Err(
-            "anvil.sketch: give rects, circles, polylines, arcs, ellipses, partial_ellipses, splines, control_splines or points (see docs/SCRIPTING.md)"
+            "anvil.sketch: give rects, circles, polylines, arcs, ellipses, partial_ellipses, splines, control_splines, points or texts (see docs/SCRIPTING.md)"
                 .into(),
         );
     }
     Ok(s)
+}
+
+/// One of `anvil.sketch{ texts = {...} }`: `{ "words", x = 0, y = 0, height = 5, font =
+/// "Source Sans 3", align = "left", angle = 0, width = 1, spacing = 1, mirror = false,
+/// stroke = 0.5 }`, all but the words optional.
+fn read_text(t: &Table) -> Result<([f64; 2], anvil_sketch::text::SketchText), String> {
+    use anvil_sketch::text::{SketchText, TextAlign, OUTLINE_FONT};
+    const USAGE: &str =
+        "anvil.sketch texts: { \"words\", x = 0, y = 0, height = 5, font = \"Source Sans 3\" }";
+    let words: String = t.get(1).map_err(|_| USAGE.to_string())?;
+    let num = |key: &str, default: f64| -> Result<f64, String> {
+        Ok(t.get::<Option<f64>>(key)
+            .map_err(|_| format!("anvil.sketch texts: {key} is a number"))?
+            .unwrap_or(default))
+    };
+    let font: Option<String> = t.get("font").map_err(|_| "anvil.sketch texts: font is a name".to_string())?;
+    let height = num("height", 5.0)?;
+    let mut x = SketchText::new(words, font.as_deref().unwrap_or(OUTLINE_FONT), height);
+    x.angle = num("angle", 0.0)?;
+    x.width = num("width", 1.0)?;
+    x.spacing = num("spacing", 1.0)?;
+    x.stroke = num("stroke", x.stroke)?;
+    x.mirror = t
+        .get::<Option<bool>>("mirror")
+        .map_err(|_| "anvil.sketch texts: mirror is true or false".to_string())?
+        .unwrap_or(false);
+    let align: Option<String> =
+        t.get("align").map_err(|_| "anvil.sketch texts: align is a name".to_string())?;
+    x.align = match align.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("left") => TextAlign::Left,
+        Some("center") | Some("centre") => TextAlign::Center,
+        Some("right") => TextAlign::Right,
+        Some(other) => {
+            return Err(format!("anvil.sketch texts: align \"{other}\" is not left, center or right"))
+        }
+    };
+    x.check().map_err(|e| format!("anvil.sketch texts: {e}"))?;
+    Ok(([num("x", 0.0)?, num("y", 0.0)?], x))
 }
 
 /// A number of mm or degrees, or an equation; `what` names the call and key for errors.

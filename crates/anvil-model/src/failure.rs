@@ -281,6 +281,11 @@ fn describe(d: Does, cause: Cause) -> Described {
             points = ends.into_iter().map(|point| SketchPoint { sketch, point }).collect();
             (fragment(&cause), suggestion, None)
         }
+        Cause::Profile(ProfileError::Text { error, .. }) => (
+            format!("its sketch's text cannot be made into outlines: {error}"),
+            "Double-click the text in the sketch to edit it.".to_string(),
+            None,
+        ),
         Cause::Profile(e) => {
             let (what, how) = match e {
                 ProfileError::Empty => (
@@ -299,6 +304,8 @@ fn describe(d: Does, cause: Cause) -> Described {
                     "its sketch's outlines cross each other",
                     "Edit the sketch so no outline crosses another; trim where they meet.",
                 ),
+                // Handled above.
+                ProfileError::Text { .. } => ("its sketch's text cannot be made into outlines", "Edit the text."),
             };
             (what.into(), how.into(), Some(e.to_string()))
         }
@@ -585,13 +592,18 @@ mod tests {
             ProfileError::OpenContour { point: 3 },
             ProfileError::Branching { point: 4 },
             ProfileError::SelfIntersecting,
+            ProfileError::Text {
+                entity: 0,
+                error: anvil_sketch::text::TextError::UnknownFont { font: "Old Font".into() },
+            },
         ];
         for p in &profile {
             match p {
                 ProfileError::Empty
                 | ProfileError::OpenContour { .. }
                 | ProfileError::Branching { .. }
-                | ProfileError::SelfIntersecting => {}
+                | ProfileError::SelfIntersecting
+                | ProfileError::Text { .. } => {}
             }
         }
         let mut all = vec![

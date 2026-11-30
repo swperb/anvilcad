@@ -140,6 +140,7 @@ impl Sketch {
                         _ => Vec2::ZERO,
                     }
                 }
+                Geom::Text { at, .. } => p(at),
             }
         };
         let ellipse = |e: usize| -> Option<Ellipse2> {
@@ -169,7 +170,8 @@ impl Sketch {
                 Geom::Ellipse { .. }
                 | Geom::EllipseArc { .. }
                 | Geom::Spline { .. }
-                | Geom::ControlSpline { .. } => 0.0,
+                | Geom::ControlSpline { .. }
+                | Geom::Text { .. } => 0.0,
             }
         };
         // A normal of entity `e` at its end point `q`: square to its direction there.
@@ -465,7 +467,8 @@ impl Sketch {
                 Geom::Line { .. }
                 | Geom::Circle { .. }
                 | Geom::Spline { .. }
-                | Geom::ControlSpline { .. } => {}
+                | Geom::ControlSpline { .. }
+                | Geom::Text { .. } => {}
             }
         }
     }
@@ -660,6 +663,7 @@ fn center_point(g: &Geom) -> PointId {
         | Geom::EllipseArc { c, .. } => c,
         Geom::Line { a, .. } => a,
         Geom::Spline { ref pts, .. } | Geom::ControlSpline { ref pts } => pts.first().copied().unwrap_or(0),
+        Geom::Text { at, .. } => at,
     }
 }
 

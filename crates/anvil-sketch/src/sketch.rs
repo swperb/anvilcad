@@ -70,6 +70,12 @@ pub enum Geom {
     ControlSpline {
         pts: Vec<PointId>,
     },
+    /// Text placed by its anchor point `at`, which turns into closed outlines in a
+    /// bundled font. See [`crate::text`] and `docs/re/sketch-entities.md`, "Text".
+    Text {
+        at: PointId,
+        text: crate::text::SketchText,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +97,7 @@ impl Entity {
                 pts.iter().copied().chain(handles.into_iter().flatten()).collect()
             }
             Geom::ControlSpline { ref pts } => pts.clone(),
+            Geom::Text { at, .. } => vec![at],
         }
     }
     /// Renames the entity's points through `f`.
@@ -128,6 +135,7 @@ impl Entity {
                     *p = f(*p);
                 }
             }
+            Geom::Text { at, .. } => *at = f(*at),
         }
     }
 
@@ -146,6 +154,10 @@ impl Entity {
     pub fn is_spline(&self) -> bool {
         matches!(self.geom, Geom::Spline { .. } | Geom::ControlSpline { .. })
     }
+    /// Text.
+    pub fn is_text(&self) -> bool {
+        matches!(self.geom, Geom::Text { .. })
+    }
     /// The centre point of a circle, arc or ellipse.
     pub fn center(&self) -> Option<PointId> {
         match self.geom {
@@ -153,7 +165,7 @@ impl Entity {
             | Geom::Arc { c, .. }
             | Geom::Ellipse { c, .. }
             | Geom::EllipseArc { c, .. } => Some(c),
-            Geom::Line { .. } | Geom::Spline { .. } | Geom::ControlSpline { .. } => None,
+            Geom::Line { .. } | Geom::Spline { .. } | Geom::ControlSpline { .. } | Geom::Text { .. } => None,
         }
     }
     /// The end points of an entity that has ends: a line, an arc, a partial ellipse or a
@@ -164,7 +176,7 @@ impl Entity {
             Geom::Spline { ref pts, .. } | Geom::ControlSpline { ref pts } => {
                 Some([*pts.first()?, *pts.last()?])
             }
-            Geom::Circle { .. } | Geom::Ellipse { .. } => None,
+            Geom::Circle { .. } | Geom::Ellipse { .. } | Geom::Text { .. } => None,
         }
     }
 }
@@ -778,6 +790,12 @@ impl Sketch {
         self.add_entity(Geom::Arc { c, a, b })
     }
 
+    /// Adds text anchored at a new point at `at` (see [`crate::text`]).
+    pub fn add_text(&mut self, at: Vec2, text: crate::text::SketchText) -> EntityId {
+        let at = self.add_point(at);
+        self.add_entity(Geom::Text { at, text })
+    }
+
     /// Adds a relation from the Add Relations panel or a script: as
     /// [`Sketch::add_constraint`], but first gives a spline through points a handle at an
     /// end whose direction the relation sets (tangency, equal curvature), so that the
@@ -854,7 +872,8 @@ impl Sketch {
             | Geom::Ellipse { .. }
             | Geom::EllipseArc { .. }
             | Geom::Spline { .. }
-            | Geom::ControlSpline { .. } => 0.0,
+            | Geom::ControlSpline { .. }
+            | Geom::Text { .. } => 0.0,
         }
     }
 
@@ -892,6 +911,12 @@ impl Sketch {
             Geom::Spline { .. } | Geom::ControlSpline { .. } => {
                 crate::spline::of(self, e).map_or(f64::INFINITY, |s| s.distance(p))
             }
+            // Anywhere in the text's box picks it; text that cannot be laid out is
+            // picked at its anchor.
+            Geom::Text { at, ref text } => match crate::text::layout(text, self.pos(at), 0) {
+                Ok(l) => crate::text::distance_to_box(&l.corners, p),
+                Err(_) => p.distance(self.pos(at)),
+            },
         }
     }
 

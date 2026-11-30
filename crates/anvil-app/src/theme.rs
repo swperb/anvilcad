@@ -391,6 +391,8 @@ pub enum Icon {
     Spline,
     /// A spline with its dashed control polygon.
     ControlSpline,
+    /// Sketch text: a capital A on its baseline, with the anchor point.
+    Text,
     TangentArc,
     Arc3,
     SketchFillet,
@@ -958,6 +960,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, ink: Color32,
                     dot(x, y, accent);
                 }
             }
+        }
+        Icon::Text => {
+            // A capital A standing on a dashed baseline, its anchor at the left.
+            path(&[(3.0, 13.0), (8.0, 2.5), (13.0, 13.0)], ln);
+            line((5.2, 8.8), (10.8, 8.8), ln);
+            dashed((1.5, 14.5), (14.5, 14.5));
+            dot(1.5, 14.5, accent);
         }
         Icon::TangentArc => {
             line((1.5, 12.0), (8.0, 12.0), ln);

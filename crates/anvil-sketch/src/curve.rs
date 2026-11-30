@@ -35,7 +35,8 @@ impl Curve2 {
             Geom::Ellipse { .. }
             | Geom::EllipseArc { .. }
             | Geom::Spline { .. }
-            | Geom::ControlSpline { .. } => return None,
+            | Geom::ControlSpline { .. }
+            | Geom::Text { .. } => return None,
         })
     }
 

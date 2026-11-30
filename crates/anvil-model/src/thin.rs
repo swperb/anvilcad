@@ -96,6 +96,13 @@ pub fn chains(sk: &Sketch) -> Result<Vec<Chain>, crate::failure::Cause> {
                     edges.push((ei, r[a], r[b]));
                 }
             }
+            // docs/re/sketch-entities.md, "Text": text is outlines, not curves to thicken.
+            Geom::Text { .. } => {
+                return Err(crate::failure::Cause::told(
+                    "its sketch has text, which a thin feature cannot thicken",
+                    "Turn off Thin feature to extrude the letters, or make the text construction geometry.",
+                ));
+            }
         }
     }
     let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -189,14 +196,16 @@ fn segment(sk: &Sketch, ei: usize, forward: bool) -> Seg2 {
             sweep: std::f64::consts::TAU,
             source: ei as u32,
         },
-        Geom::Ellipse { .. } | Geom::EllipseArc { .. } | Geom::Spline { .. } | Geom::ControlSpline { .. } => {
-            match sk.segment_of(ei) {
-                Some(s) => s,
-                None => {
-                    Seg2::Line { a: anvil_kernel::Vec2::ZERO, b: anvil_kernel::Vec2::ZERO, source: ei as u32 }
-                }
+        Geom::Ellipse { .. }
+        | Geom::EllipseArc { .. }
+        | Geom::Spline { .. }
+        | Geom::ControlSpline { .. }
+        | Geom::Text { .. } => match sk.segment_of(ei) {
+            Some(s) => s,
+            None => {
+                Seg2::Line { a: anvil_kernel::Vec2::ZERO, b: anvil_kernel::Vec2::ZERO, source: ei as u32 }
             }
-        }
+        },
     };
     if forward {
         seg

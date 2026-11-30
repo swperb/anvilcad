@@ -14,6 +14,8 @@ pub mod regions;
 pub mod sketch;
 pub mod solver;
 pub mod spline;
+mod strokes;
+pub mod text;
 pub mod tools;
 pub mod transform;
 

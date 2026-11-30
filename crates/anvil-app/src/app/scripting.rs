@@ -1104,6 +1104,9 @@ impl Host for AppHost<'_> {
         for p in &spec.points {
             sf.sketch.add_point(anvil_kernel::v2(p[0], p[1]));
         }
+        for (at, t) in &spec.texts {
+            sf.sketch.add_text(anvil_kernel::v2(at[0], at[1]), t.clone());
+        }
         let before = self.app.doc.clone();
         let id = self.app.doc.add_feature(FeatureKind::Sketch(sf));
         // Rebuild now, so a face that cannot carry a sketch fails here rather than at the
