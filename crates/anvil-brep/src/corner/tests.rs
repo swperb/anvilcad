@@ -265,3 +265,161 @@ fn smooth_joins_leave_the_corner_to_the_rounds() {
     let ids: Vec<EdgeId> = (0..plate.edges.len() as u32).map(EdgeId).collect();
     assert!(ball_corners(&plate, &ids, 0.5).expect("no refusal").is_empty());
 }
+
+/// The picked edges and every other edge between the same two faces.
+fn same_faces(solid: &Solid, picked: &[EdgeId]) -> Vec<EdgeId> {
+    let pair = |id: EdgeId| match solid.edge_faces(id)[..] {
+        [a, b] => Some((a.0.min(b.0), a.0.max(b.0))),
+        _ => None,
+    };
+    let pairs: Vec<_> = picked.iter().map(|id| pair(*id)).collect();
+    (0..solid.edges.len() as u32)
+        .map(EdgeId)
+        .filter(|id| picked.contains(id) || pair(*id).is_some_and(|p| pairs.contains(&Some(p))))
+        .collect()
+}
+
+/// Rounds the edges through `points` as brep-bench's AnvilCAD runner does (its `blend`):
+/// the corners found first, the edges blended in smooth runs, found afresh after each
+/// run and leaving out pieces a corner holds, then each corner closed.
+fn round_like_the_bench(solid: &Solid, points: &[DVec3], r: f64) -> (Solid, Vec<Corner>) {
+    let picked: Vec<EdgeId> = points.iter().map(|p| edge_near(solid, *p, 1e-6).expect("edge")).collect();
+    let corners = ball_corners(solid, &same_faces(solid, &picked), r).expect("corners");
+    let mut s = solid.clone();
+    let mut left: Vec<DVec3> = points.to_vec();
+    while !left.is_empty() {
+        let picked: Vec<EdgeId> = left.iter().map(|p| edge_near(&s, *p, 1e-6).expect("edge again")).collect();
+        let candidates: Vec<EdgeId> = same_faces(&s, &picked)
+            .into_iter()
+            .filter(|id| !corners.iter().any(|c| c.holds_edge(&s, *id)))
+            .collect();
+        let run = crate::blend::smooth_run(&s, picked[0], &candidates);
+        let tagged: Vec<_> = run.iter().map(|id| (*id, 0)).collect();
+        let mut out = blend_chain(&s, &tagged, Blend::Fillet(r), 1).expect("round");
+        assert_eq!(out.len(), 1);
+        s = out.remove(0);
+        left = left.into_iter().zip(&picked).filter(|(_, id)| !run.contains(id)).map(|(p, _)| p).collect();
+    }
+    for (i, c) in corners.iter().enumerate() {
+        let tags: Vec<u32> = (0..c.face_count() as u32).map(|k| 100 + 8 * i as u32 + k).collect();
+        let mut out = close_corner(&s, c, 1, &tags).expect("close");
+        assert_eq!(out.len(), 1);
+        s = out.remove(0);
+    }
+    (s, corners)
+}
+
+fn kinds(s: &Solid) -> std::collections::BTreeMap<&'static str, usize> {
+    let mut m = std::collections::BTreeMap::new();
+    for f in &s.faces {
+        let k = match f.surface {
+            Surface::Plane { .. } => "plane",
+            Surface::Cylinder { .. } => "cylinder",
+            Surface::Sphere { .. } => "sphere",
+            Surface::Torus { .. } => "torus",
+            _ => "other",
+        };
+        *m.entry(k).or_insert(0) += 1;
+    }
+    m
+}
+
+#[test]
+fn half_cylinder_corners_are_ball_patches() {
+    // brep-bench's fillet/half-cylinder-every-edge-rounded (#217): the half of the
+    // cylinder of radius 5 about z, z from 0 to 10, y >= 0, all six edges rounded to 1.
+    // Volume 376.548703, area 301.055305; 3 planes, the cylinder side, 4 cylinder
+    // rounds, 2 torus rounds and 4 sphere corners.
+    let half = Loop2::new(vec![
+        Segment::Arc { center: DVec2::ZERO, radius: 5.0, start: 0.0, sweep: PI },
+        Segment::Line { a: DVec2::new(-5.0, 0.0), b: DVec2::new(5.0, 0.0) },
+    ]);
+    let r = build_regions(&[half]).expect("region");
+    let bar = extrude::extrude(&Frame::world(), &r[0], 0.0, 10.0).expect("bar");
+    let pts = [
+        DVec3::new(0., 5., 0.),
+        DVec3::new(0., 5., 10.),
+        DVec3::new(5., 0., 5.),
+        DVec3::new(-5., 0., 5.),
+        DVec3::new(0., 0., 0.),
+        DVec3::new(0., 0., 10.),
+    ];
+    let (s, corners) = round_like_the_bench(&bar, &pts, 1.0);
+    assert_eq!(corners.len(), 4);
+    for c in &corners {
+        // The ball touches the round face 4 from the axis, and both flat faces at 1.
+        let centre = c.patches[0].centre;
+        assert!((centre.x.hypot(centre.y) - 4.0).abs() < 1e-12, "{centre}");
+        assert!((centre.y - 1.0).abs() < 1e-12 && ((centre.z - 5.0).abs() - 4.0).abs() < 1e-12, "{centre}");
+    }
+    measure(&s);
+    let p = mass::exact_properties(&s).expect("exact");
+    assert!(near(p.volume, 376.548703, 2e-9), "{}", p.volume);
+    assert!(near(p.area, 301.055305, 2e-9), "{}", p.area);
+    let want = [("cylinder", 5), ("plane", 3), ("sphere", 4), ("torus", 2)].into_iter().collect();
+    assert_eq!(kinds(&s), want);
+}
+
+/// The half of the cylinder of radius 5 about z where y >= 0, z from `z0` to `z1`.
+fn half_cylinder(z0: f64, z1: f64) -> Solid {
+    let half = Loop2::new(vec![
+        Segment::Arc { center: DVec2::ZERO, radius: 5.0, start: 0.0, sweep: PI },
+        Segment::Line { a: DVec2::new(-5.0, 0.0), b: DVec2::new(5.0, 0.0) },
+    ]);
+    let r = build_regions(&[half]).expect("region");
+    extrude::extrude(&Frame::world(), &r[0], z0, z1).expect("half cylinder")
+}
+
+/// The section area a round of 1 takes from (or adds to) the corner between the circle
+/// of radius 5 and a line through its centre: the sector of 5 out to where the round
+/// touches it, `theta = asin(1/4)`, less the triangle from the centre to the round's
+/// centre and the round's own sector of `pi/2 + theta`: `12 theta - sqrt(15)/2 - pi/4`.
+fn corner_section() -> f64 {
+    12.0 * 0.25f64.asin() - 15f64.sqrt() / 2.0 - PI / 4.0
+}
+
+#[test]
+fn straight_edges_beside_a_cylinder_round_to_cylinders() {
+    // The two straight edges of a half cylinder (between its round face and its flat one),
+    // rounded to 1: closed-form cylinder rounds, centred 4 from the axis and 1 off the
+    // flat face, rather than swept splines.
+    let bar = half_cylinder(0.0, 10.0);
+    let mut s = bar.clone();
+    for p in [DVec3::new(5., 0., 5.), DVec3::new(-5., 0., 5.)] {
+        let e = edge_near(&s, p, 1e-6).expect("edge");
+        s = blend_chain(&s, &[(e, 0)], Blend::Fillet(1.0), 1).expect("round").remove(0);
+    }
+    measure(&s);
+    let p = mass::exact_properties(&s).expect("exact");
+    let want = 125.0 * PI - 20.0 * corner_section();
+    assert!(near(p.volume, want, 1e-9), "{} vs {want}", p.volume);
+    let rounds: Vec<_> = s
+        .faces
+        .iter()
+        .filter_map(|f| match f.surface {
+            Surface::Cylinder { frame, radius } if (radius - 1.0).abs() < 1e-12 => Some(frame.origin),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rounds.len(), 2);
+    assert!(rounds.iter().all(|o| (o.x.abs() - 15f64.sqrt()).abs() < 1e-12 && (o.y - 1.0).abs() < 1e-12));
+    assert!(s.faces.iter().all(|f| !matches!(f.surface, Surface::BSpline(_))));
+}
+
+#[test]
+fn straight_edge_inside_a_hole_fills_to_a_cylinder() {
+    // A block with a D-shaped hole through it, one of the hole's straight inside edges
+    // (where its flat side meets its round side) rounded to 1: the round fills the
+    // same section as it cuts from the half cylinder's outside edge.
+    let block = prism(&[(-10., -10.), (10., -10.), (10., 10.), (-10., 10.)], 0.0, 10.0);
+    let part =
+        boolean::boolean(&block, &half_cylinder(-1.0, 11.0), BoolOp::Subtract).expect("hole").remove(0);
+    let e = edge_near(&part, DVec3::new(5., 0., 5.), 1e-6).expect("edge");
+    assert_eq!(crate::blend::crease(&part, e), Some(false), "a concave edge");
+    let s = blend_chain(&part, &[(e, 0)], Blend::Fillet(1.0), 1).expect("round").remove(0);
+    measure(&s);
+    let p = mass::exact_properties(&s).expect("exact");
+    let want = 4000.0 - 125.0 * PI + 10.0 * corner_section();
+    assert!(near(p.volume, want, 1e-9), "{} vs {want}", p.volume);
+    assert!(s.faces.iter().all(|f| !matches!(f.surface, Surface::BSpline(_))));
+}

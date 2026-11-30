@@ -1,6 +1,6 @@
-//! Fillets and chamfers on straight edges between planar faces, and on whole circular
-//! edges between faces round about the circle's axis (planes square to it, cylinders and
-//! cones on it).
+//! Fillets and chamfers on straight edges between planar faces, fillets on straight edges
+//! beside a cylinder that runs along them, and blends on whole circular edges between
+//! faces round about the circle's axis (planes square to it, cylinders and cones on it).
 //!
 //! A blend is made with an exact boolean: a tool whose cross-section is the material
 //! between the edge and the fillet arc (or chamfer line) is cut away from a convex edge,
@@ -154,11 +154,11 @@ fn check_fit(
     edge: EdgeId,
     blend: Blend,
     p: DVec3,
-    sides: [(usize, DVec3, f64); 2],
+    sides: &[(usize, DVec3, f64)],
 ) -> Result<()> {
     let mut limit = Some(f64::INFINITY);
     let mut fits = true;
-    for (f, w, s) in sides {
+    for &(f, w, s) in sides {
         if on_smooth_face(solid, f, p + w * s * 0.999) {
             continue;
         }
@@ -406,19 +406,36 @@ fn analytic_tool(solid: &Solid, edge: EdgeId, blend: Blend, tag_base: u32) -> Re
     let len = (p1 - p0).length();
     let d = (p1 - p0) / len;
 
-    // The two faces meeting at the edge, with the direction pointing from
-    // the edge into each face.
+    // The two faces meeting at the edge, with the direction pointing from the edge into
+    // each face. A cylinder along the edge (a boss's side meeting a face parallel to its
+    // axis) has the same normal all along it, so it is taken here too; a round is then a
+    // cylinder as well (see [`ruled_round_tool`]).
     let mut sides: Vec<(usize, DVec3, DVec3)> = Vec::new();
+    let mut curved = false;
     for (fi, face) in solid.faces.iter().enumerate() {
         for l in face.loops() {
             for c in &l.coedges {
                 if c.edge != edge {
                     continue;
                 }
-                let Surface::Plane { frame } = face.surface else {
-                    return Err(KernelError::Unsupported("fillets and chamfers next to curved faces".into()));
+                let n = match face.surface {
+                    Surface::Plane { frame } => {
+                        if face.reversed {
+                            -frame.z
+                        } else {
+                            frame.z
+                        }
+                    }
+                    Surface::Cylinder { frame, .. } if frame.z.cross(d).length() < 1e-9 => {
+                        curved = true;
+                        face.normal_at(p0)
+                    }
+                    _ => {
+                        return Err(KernelError::Unsupported(
+                            "fillets and chamfers next to curved faces".into(),
+                        ));
+                    }
                 };
-                let n = if face.reversed { -frame.z } else { frame.z };
                 let travel = if c.reversed { -d } else { d };
                 // Loops run counter-clockwise about the outward normal, so
                 // the face lies to the left of its edges.
@@ -434,13 +451,24 @@ fn analytic_tool(solid: &Solid, edge: EdgeId, blend: Blend, tag_base: u32) -> Re
         return invalid("the faces at this edge are tangent; there is nothing to blend");
     }
     let convex = bend < 0.0;
+    if curved {
+        return ruled_round_tool(
+            solid,
+            edge,
+            blend,
+            tag_base,
+            [p0, p1],
+            [(fa, na, wa), (fb, nb, wb)],
+            convex,
+        );
+    }
     let phi = wa.dot(wb).clamp(-1.0, 1.0).acos();
     let (sa, sb) = blend.setbacks(phi, fa, fb)?;
     let setback = sa.max(sb);
 
     // The blend must fit on both faces.
     let mid = (p0 + p1) * 0.5;
-    check_fit(solid, edge, blend, mid, [(fa, wa, sa), (fb, wb, sb)])?;
+    check_fit(solid, edge, blend, mid, &[(fa, wa, sa), (fb, wb, sb)])?;
 
     // Cross-section in a frame with z along the edge and x into face A.
     let frame = Frame::new(p0, d, wa)?;
@@ -483,6 +511,155 @@ fn analytic_tool(solid: &Solid, edge: EdgeId, blend: Blend, tag_base: u32) -> Re
     let region = regions.first().ok_or_else(|| KernelError::InvalidInput("degenerate blend".into()))?;
     let tool = extrude::extrude(&frame, region, z0, z1)?;
     Ok((tool, convex))
+}
+
+/// Rounds a straight edge where one of its faces or both are cylinders along it (the side
+/// of a boss meeting a face parallel to its axis), with the side being rounded inside each
+/// cylinder. In the section across the edge each face is a line or a circle, and the round
+/// is the circle of the radius tangent to both: its centre lies on each face moved in by
+/// the radius (a line, or a circle `r` smaller about the same centre). The tool is that
+/// section, closed by sides pushed off the faces at the round's ends, extruded along the
+/// edge as for flat faces; its round face is a cylinder. A chamfer next to a curved face,
+/// and a round on the outside of a cylinder (a hole's side at a convex edge), are left to
+/// the swept tool.
+#[allow(clippy::too_many_arguments)]
+fn ruled_round_tool(
+    solid: &Solid,
+    edge: EdgeId,
+    blend: Blend,
+    tag_base: u32,
+    [p0, p1]: [DVec3; 2],
+    sides: [(usize, DVec3, DVec3); 2],
+    convex: bool,
+) -> Result<(Solid, bool)> {
+    let Blend::Fillet(r) = blend else {
+        return Err(KernelError::Unsupported("chamfers next to curved faces".into()));
+    };
+    let len = (p1 - p0).length();
+    let d = (p1 - p0) / len;
+    let mid = (p0 + p1) * 0.5;
+    let [(_, _, wa), (_, _, wb)] = sides;
+    let frame = Frame::new(p0, d, wa)?;
+    let to2 = |v: DVec3| DVec2::new(v.dot(frame.x), v.dot(frame.y));
+    let k = if convex { 1.0 } else { -1.0 };
+    // Each face in the section: a line through the edge (the origin) with outward normal
+    // `n`, or a circle about `o` of radius `big` whose outward normal is `e` times the
+    // direction away from `o`.
+    enum Side {
+        Line { n: DVec2 },
+        Circle { o: DVec2, big: f64, e: f64 },
+    }
+    let mut section = Vec::new();
+    for (f, n, _) in sides {
+        section.push(match solid.faces[f].surface {
+            Surface::Cylinder { frame: cf, radius: big } => {
+                let o = to2(cf.origin - p0);
+                let e = if to2(n).dot(-o) >= 0.0 { 1.0 } else { -1.0 };
+                // The side being rounded (the material at a convex edge, the empty side at a
+                // concave one) must lie inside the cylinder.
+                if k * e < 0.0 {
+                    return Err(KernelError::Unsupported(
+                        "rounding an edge on the outside of a cylinder".into(),
+                    ));
+                }
+                if big <= r * (1.0 + 1e-9) {
+                    return Err(KernelError::BlendTooLarge {
+                        edge,
+                        blend: blend.name(),
+                        size: r,
+                        limit: Some(big),
+                    });
+                }
+                Side::Circle { o, big, e }
+            }
+            _ => Side::Line { n: to2(n) },
+        });
+    }
+    // How far `q` lies outside a face moved in by the radius, and the direction that grows
+    // it fastest.
+    let offset = |s: &Side, q: DVec2| match *s {
+        Side::Line { n } => (q.dot(n) + k * r, n),
+        Side::Circle { o, big, .. } => ((q - o).length() - (big - r), (q - o).normalize_or_zero()),
+    };
+    // The round's centre, by Newton's method from where the faces' tangent lines at the
+    // edge, moved in, meet.
+    let [na0, nb0] = [to2(sides[0].1), to2(sides[1].1)];
+    let solve = |n1: DVec2, n2: DVec2, t1: f64, t2: f64| {
+        let det = n1.perp_dot(n2);
+        (det.abs() > 1e-12).then(|| DVec2::new(t1 * n2.y - t2 * n1.y, n1.x * t2 - n2.x * t1) / det)
+    };
+    let mut q = solve(na0, nb0, -k * r, -k * r)
+        .ok_or_else(|| KernelError::InvalidInput("degenerate fillet".into()))?;
+    for _ in 0..64 {
+        let (fa_, ga) = offset(&section[0], q);
+        let (fb_, gb) = offset(&section[1], q);
+        let Some(step) = solve(ga, gb, -fa_, -fb_) else { break };
+        q += step;
+        if step.length() < 1e-15 * (1.0 + q.length()) {
+            break;
+        }
+    }
+    let tol = 1e-9 * (1.0 + r + q.length());
+    if section.iter().any(|s| offset(s, q).0.abs() > tol) {
+        return invalid("the faces next to this edge leave no room for a fillet of this size");
+    }
+    // Where the round touches each face, and the face's outward normal there.
+    let touch = |s: &Side| match *s {
+        Side::Line { n } => (q + n * (k * r), n),
+        Side::Circle { o, big, e } => {
+            let u = (q - o).normalize_or_zero();
+            (o + u * big, u * e)
+        }
+    };
+    let ((a, na), (b, nb)) = (touch(&section[0]), touch(&section[1]));
+    let world = |v: DVec2, at: DVec3| at + frame.x * v.x + frame.y * v.y;
+    // The round must fit on both faces, as for flat faces; a cylinder's contact is checked
+    // just short of the round's end, on the cylinder.
+    let mut flat = Vec::new();
+    for (s, (f, _, w), end) in [(&section[0], sides[0], a), (&section[1], sides[1], b)] {
+        match *s {
+            Side::Line { .. } => flat.push((f, w, end.length())),
+            Side::Circle { o, big, .. } => {
+                let (from, to) = (-o, end - o);
+                let turn = from.perp_dot(to).atan2(from.dot(to)) * 0.999;
+                let p = o + DVec2::from_angle(turn).rotate(from).normalize_or_zero() * big;
+                if !on_smooth_face(solid, f, world(p, mid)) {
+                    return Err(KernelError::BlendTooLarge {
+                        edge,
+                        blend: blend.name(),
+                        size: r,
+                        limit: None,
+                    });
+                }
+            }
+        }
+    }
+    check_fit(solid, edge, blend, mid, &flat)?;
+    let round = [true, false]
+        .into_iter()
+        .filter_map(|ccw| Segment::arc_from_center(q, a, b, ccw))
+        .find(|s| matches!(s, Segment::Arc { sweep, .. } if sweep.abs() < PI))
+        .ok_or_else(|| KernelError::InvalidInput("degenerate fillet".into()))?;
+    let setback = a.length().max(b.length());
+    let push = fit_push(solid, a, b, DVec2::ZERO, na, nb, setback, convex, |v| {
+        [p0, mid, p1].map(|at| world(v, at))
+    })?;
+    let regions = build_regions(&[pushed_section(round, a, b, DVec2::ZERO, na, nb, push, tag_base)])?;
+    // Past an end only where the far side is open (convex) or solid (concave), as for flat
+    // faces.
+    let margin = setback * 2.0;
+    let probe = (wa + wb) * setback * 0.25;
+    let extend = |end: DVec3, out: DVec3| -> Result<f64> {
+        if runs_on(solid, edge, end, out) {
+            return Ok(0.0);
+        }
+        let inside = boolean::contains_point(solid, end + out * (margin * 0.5) + probe)?;
+        Ok(if inside != convex { margin } else { 0.0 })
+    };
+    let z0 = -extend(p0, -d)?;
+    let z1 = len + extend(p1, d)?;
+    let region = regions.first().ok_or_else(|| KernelError::InvalidInput("degenerate blend".into()))?;
+    Ok((extrude::extrude(&frame, region, z0, z1)?, convex))
 }
 
 /// The faces at an edge, each with its outward normal at `p` and the direction from
@@ -659,7 +836,7 @@ fn round_edge_tool(
     let phi = wa.dot(wb).clamp(-1.0, 1.0).acos();
     let (sa, sb) = blend.setbacks(phi, fa, fb)?;
     let setback = sa.max(sb);
-    check_fit(solid, edge, blend, p, [(fa, wa, sa), (fb, wb, sb)])?;
+    check_fit(solid, edge, blend, p, &[(fa, wa, sa), (fb, wb, sb)])?;
 
     // The cross-section in the meridian half-plane through `p`: x away from the axis,
     // y along it, the edge at (radius, 0).

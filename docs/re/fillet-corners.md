@@ -96,8 +96,23 @@ Inputs: a fillet feature (constant radius `r`, circular profile) and its edges.
   square to its edge, running into the patch tangentially. At a box corner the patch is an
   eighth of the ball, at an octahedron's corner a square patch between four rounds, and at
   an inside corner the empty eighth of the ball is filled.
-- **What it needs.** Flat faces and straight edges at the corner, all of its edges convex
-  or all concave.
+- **What it needs.** All of the corner's edges convex or all concave, between faces that
+  are flat or cylinders with the side being rounded inside them (the round side of a boss
+  or a half cylinder at a convex corner), its edges straight or circular. Moved in by `r`,
+  such a cylinder is the cylinder `r` smaller on the same axis, so the ball's centre is
+  where that cylinder and the other faces moved in meet, and each face is taken by its
+  normal where the ball touches it. The patch is bounded, as at a box's corner, by the
+  planes through the centre spanned by two faces' normals: a straight round beside the
+  cylinder ends square to its edge, and a rim's torus round ends on the plane through the
+  axis. On brep-bench's `fillet/half-cylinder-every-edge-rounded` (radius 5, height 10,
+  `r` = 1, issue #217) the centres are at `(±√15, 1, 1)` and `(±√15, 1, 9)`, the volume
+  376.548703 and the area 301.055305. A corner with such a cylinder that no one ball
+  touches is left to the rounds.
+- **Straight edges beside a cylinder.** A straight edge between a flat face and a
+  cylinder along it (or two such cylinders) is rounded in closed form, as between flat
+  faces: in the section across the edge the round is the circle of `r` tangent to the
+  line and the circle, so the round face is an exact cylinder. Without it the round was
+  a swept B-spline, and the corner's ball could not be closed against it.
 - **A split corner.** Where no point is at `r` from every face's plane (the apex of a
   pyramid on a rectangle), no ball touches all the faces. Moved in by `r`, the faces meet
   instead along a short ridge, from a point where three of them meet to another. The
@@ -139,7 +154,9 @@ on its own: closing the corner takes it away.
 
 - Corners whose faces, moved in by the radius, meet in more than one ridge (five or more
   faces at a vertex in general) are refused.
-- Corners with convex and concave edges, corners next to curved faces or curved edges,
+- Corners with convex and concave edges, corners next to curved faces other than the
+  cylinders above (a hole's side at a convex corner, cones, tori, splines) or other curved
+  edges,
   fillets of different radii meeting, conic and curvature-continuous profiles, chamfers'
   corners, the Round corners option, setbacks and the FilletXpert's alternative corners
   are not offered. These corners are left as the rounds make them, or refused as above.
