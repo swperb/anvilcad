@@ -1,6 +1,7 @@
 # AnvilCAD
 
 [![Discord](https://img.shields.io/discord/1574423192205004920?label=Discord&logo=discord&logoColor=white&color=5865F2)](https://discord.gg/B3tnQ7e9bx)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/swperb/anvilcad/badge)](https://scorecard.dev/viewer/?uri=github.com/swperb/anvilcad)
 
 Free and open source parametric 3D CAD, written in Rust, with its own geometry kernels.
 If you know SOLIDWORKS, the workflow will feel familiar: a feature tree, sketches on planes
