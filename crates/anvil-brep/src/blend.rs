@@ -143,9 +143,10 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T> {
 
 /// Refuses a blend wider than the faces next to `edge`. Each of `sides` is a face, the
 /// direction from `p` on the edge into it, square to the edge, and how far the blend sets
-/// back along it; where it ends must lie on the face. A refusal says how large a blend of
-/// the same kind fits: the setbacks grow in proportion to the size, so it is the size
-/// scaled by the shortest reach across a face over the setback that does not fit. (A
+/// back along it; where it ends must lie on the face, or on a face it runs on into
+/// smoothly (see [`on_smooth_face`]). A refusal says how large a blend of the same kind
+/// fits: the setbacks grow in proportion to the size, so it is the size scaled by the
+/// shortest reach across a face over the setback that does not fit. (A
 /// chamfer's second distance does not grow with its first, so where only that one does
 /// not fit, no limit is given.)
 fn check_fit(
@@ -158,7 +159,7 @@ fn check_fit(
     let mut limit = Some(f64::INFINITY);
     let mut fits = true;
     for (f, w, s) in sides {
-        if boolean::face_contains(solid, f, p + w * s * 0.999) {
+        if on_smooth_face(solid, f, p + w * s * 0.999) {
             continue;
         }
         fits = false;
@@ -174,6 +175,53 @@ fn check_fit(
     Err(KernelError::BlendTooLarge { edge, blend: blend.name(), size: blend.size(), limit })
 }
 
+/// Whether `p` lies on face `f` or on a face that runs on smoothly from it: one reached
+/// across edges where the faces on either side meet without a crease. A boolean can leave
+/// one flat or curved face split into pieces along seams (the bottom of a plate united
+/// with a lug, issue #216), and a blend's contact may cross such a seam onto the next
+/// piece. [`boolean::face_contains`] still requires `p` to lie on that piece's surface,
+/// so a contact that runs off onto a face of another shape, which the ball would not
+/// touch where it was solved, is not counted.
+pub(crate) fn on_smooth_face(solid: &Solid, f: usize, p: DVec3) -> bool {
+    let mut seen = vec![f];
+    let mut next = 0;
+    while let Some(&g) = seen.get(next) {
+        next += 1;
+        if boolean::face_contains(solid, g, p) {
+            return true;
+        }
+        let Some(face) = solid.faces.get(g) else {
+            continue;
+        };
+        for c in face.loops().flat_map(|l| l.coedges.iter()) {
+            let Some(e) = solid.edge(c.edge) else {
+                continue;
+            };
+            let mid = e.curve.eval(0.5 * (e.t0 + e.t1));
+            for h in solid.edge_faces(c.edge) {
+                let h = h.0 as usize;
+                if !seen.contains(&h) && smooth_at(solid, g, h, mid) {
+                    seen.push(h);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether faces `a` and `b` have the same outward normal at `p`, a point on an edge
+/// they share.
+fn smooth_at(solid: &Solid, a: usize, b: usize, p: DVec3) -> bool {
+    let normal = |f: &crate::topo::Face| {
+        let n = f.surface.normal_at(p);
+        if f.reversed { -n } else { n }
+    };
+    match (solid.faces.get(a), solid.faces.get(b)) {
+        (Some(fa), Some(fb)) => normal(fa).dot(normal(fb)) > 1.0 - 1e-9,
+        _ => false,
+    }
+}
+
 /// How far from `p`, on the boundary of face `f`, the face reaches in direction `w`,
 /// given that it ends before `beyond`: the last point on it, found by bisection, so to
 /// within the tolerance [`boolean::face_contains`] allows at a face's boundary.
@@ -181,7 +229,7 @@ fn reach(solid: &Solid, f: usize, p: DVec3, w: DVec3, beyond: f64) -> f64 {
     let (mut on, mut off) = (0.0, beyond);
     for _ in 0..60 {
         let t = 0.5 * (on + off);
-        if boolean::face_contains(solid, f, p + w * t) {
+        if on_smooth_face(solid, f, p + w * t) {
             on = t;
         } else {
             off = t;
@@ -848,6 +896,56 @@ mod tests {
         assert_eq!(r.len(), 1);
         let exact = before + (4.0 - PI) * 5.0;
         assert!((volume(&r) - exact).abs() < 0.05, "{}", volume(&r));
+    }
+
+    /// The L-block's inside upright edge, at (20, 20), rounded to `big`, and the bottom
+    /// edge of that round: a quarter circle about (20 + big, 20 + big).
+    fn l_block_with_a_round(big: f64) -> (Solid, EdgeId) {
+        let pts = [(0., 0.), (40., 0.), (40., 20.), (20., 20.), (20., 40.), (0., 40.)]
+            .map(|p| DVec2::new(p.0, p.1));
+        let l = prism(&pts, 10.0);
+        let s = blend_edge(&l, edge(&l, DVec3::new(20., 20., 5.)), Blend::Fillet(big), 1, 0)
+            .expect("round")
+            .remove(0);
+        let k = big * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let rim = edge(&s, DVec3::new(20. + k, 20. + k, 0.));
+        (s, rim)
+    }
+
+    #[test]
+    fn fillet_the_bottom_of_an_inside_round() {
+        // #216: the round fills the L's inside corner, leaving a small piece of the bottom
+        // between its arc and the corner, R (sqrt 2 - 1) across at the middle. The fit
+        // check took that piece for the whole bottom and refused any fillet wider.
+        let rounded = |big: f64| 12000.0 + 10.0 * big * big * (1.0 - PI / 4.0);
+        for (big, r) in [(3.0, 1.0), (3.0, 2.0), (4.0, 2.0), (4.0, 3.5)] {
+            let (s, rim) = l_block_with_a_round(big);
+            let before = mass::exact_properties(&s).expect("volume").volume;
+            assert!((before - rounded(big)).abs() / before < 1e-9, "{before} vs {}", rounded(big));
+            let out =
+                blend_edge(&s, rim, Blend::Fillet(r), 1, 10).unwrap_or_else(|e| panic!("{big} {r}: {e}"));
+            assert_eq!(out.len(), 1);
+            check::validate(&out[0]).expect("valid");
+            // Pappus: the corner section (1 - pi/4) r^2, its centroid d out from the
+            // round's wall, swept a quarter turn about the round's axis.
+            let d = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+            let want = rounded(big) - (1.0 - PI / 4.0) * r * r * 0.5 * PI * (big + d);
+            let v = mass::exact_properties(&out[0]).expect("volume").volume;
+            assert!((v - want).abs() / want < 1e-9, "{big} {r}: {v} vs {want}");
+        }
+    }
+
+    #[test]
+    fn fillet_the_bottom_of_an_inside_round_too_tall_is_refused() {
+        // Wider than the round is tall: still refused, with the round's height the limit.
+        let (s, rim) = l_block_with_a_round(4.0);
+        match blend_edge(&s, rim, Blend::Fillet(11.0), 1, 10) {
+            Err(KernelError::BlendTooLarge { size, limit: Some(limit), .. }) => {
+                assert_eq!(size, 11.0);
+                assert!((limit - 10.0).abs() < 1e-4, "{limit}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

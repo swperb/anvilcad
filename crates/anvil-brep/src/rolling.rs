@@ -878,8 +878,8 @@ impl Roller<'_> {
             let s = self
                 .section(t, &near)
                 .ok_or_else(|| KernelError::Unsupported("the ball cannot roll along this edge".into()))?;
-            if !boolean::face_contains(self.solid, leg.fa, s.a)
-                || !boolean::face_contains(self.solid, leg.fb, s.b)
+            if !crate::blend::on_smooth_face(self.solid, leg.fa, s.a)
+                || !crate::blend::on_smooth_face(self.solid, leg.fb, s.b)
             {
                 return Err(KernelError::BlendTooLarge {
                     edge: leg.id,
