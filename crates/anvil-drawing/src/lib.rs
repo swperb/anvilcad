@@ -1,6 +1,7 @@
-//! AnvilCAD drawings: a sheet showing standard views of a part, projected from the part's
-//! exact bodies with hidden lines removed or dashed, with model and reference dimensions
-//! and a title block filled from the part's properties, exported as vector PDF or DXF.
+//! AnvilCAD drawings: a sheet showing standard views of a part or an assembly, projected
+//! from the exact bodies with hidden lines removed or dashed, with model and reference
+//! dimensions, a title block filled from the model's properties, and for an assembly a BOM
+//! table and balloons, exported as vector PDF or DXF.
 //!
 //! The behaviour follows the specification in `docs/re/drawings.md`. The pieces:
 //!
@@ -13,9 +14,11 @@
 //! - [`dims`]: model and reference dimensions, and how they are drawn;
 //! - [`edit`]: changing a model dimension's value in the part, from the drawing;
 //! - [`title`]: the title block and its `{Name}` placeholders;
+//! - [`bom`]: an assembly drawing's BOM table and balloons;
 //! - [`layout`]: placing the views on the sheet and choosing pens;
 //! - [`pdf`] and [`dxf`]: writing the laid-out sheet.
 
+pub mod bom;
 pub mod callout;
 pub mod detail;
 pub mod dims;
@@ -31,6 +34,7 @@ pub mod title;
 
 pub use glam;
 
+pub use bom::{AssemblyBom, Balloon, BomTable};
 pub use callout::{HoleCallout, HoleData, HoleType};
 pub use detail::DetailDef;
 pub use dims::{DimSource, Dimension, ModelItem, RefPick};
@@ -43,10 +47,11 @@ pub use title::{TitleBlock, TitleField};
 
 use anvil_brep::Solid;
 use anvil_kernel::Frame;
+use anvil_model::assembly::FileStamp;
 use anvil_model::{BodyOp, EndCondition, FeatureKind};
 use anvil_sketch::Sketch;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Why a part's views cannot be drawn, in words for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,9 +120,10 @@ pub struct FeatureSize {
     pub axis: Option<(glam::DVec3, glam::DVec3)>,
 }
 
-/// Everything a drawing takes from its part: the exact bodies the views are projected
-/// from, the sketches and depths model dimensions come from, and the values the title block
-/// is filled with.
+/// Everything a drawing takes from its part or assembly: the exact bodies the views are
+/// projected from, the sketches and depths model dimensions come from, the values the
+/// title block is filled with, and for an assembly which component each body belongs to
+/// and the bill of materials.
 #[derive(Debug, Clone, Default)]
 pub struct PartData {
     pub bodies: Vec<Solid>,
@@ -145,11 +151,40 @@ pub struct PartData {
     pub holes: Vec<HoleData>,
     /// The part's file name without its extension.
     pub file_name: String,
+    /// For an assembly: the component instance each body belongs to, by its path of
+    /// component ids from the top assembly, in `bodies`' order. Empty for a part.
+    pub components: Vec<Vec<u32>>,
+    /// For an assembly: each body's hatch pattern, after its part's material, in `bodies`'
+    /// order. Empty for a part, whose bodies all take `hatch`.
+    pub hatches: Vec<HatchPattern>,
+    /// For an assembly: its bill of materials. `None` for a part.
+    pub bom: Option<AssemblyBom>,
+    /// For an assembly: the components left out of the views because their files cannot be
+    /// read, as "name: why".
+    pub skipped: Vec<String>,
+    /// The files the data was read from and how each looked just before it was read, to
+    /// tell when one is saved again.
+    pub files: Vec<(PathBuf, FileStamp)>,
 }
 
 impl PartData {
     pub fn sketch(&self, feature: u32) -> Option<&PlacedSketch> {
         self.sketches.iter().find(|s| s.feature == feature)
+    }
+
+    /// True for an assembly's data.
+    pub fn is_assembly(&self) -> bool {
+        self.bom.is_some()
+    }
+
+    /// The hatch pattern of each body, for [`project_views`].
+    pub fn hatch_patterns(&self) -> Vec<HatchPattern> {
+        if self.hatches.is_empty() { vec![self.hatch] } else { self.hatches.clone() }
+    }
+
+    /// True when a file the data was read from has been saved, replaced or removed since.
+    pub fn files_changed(&self) -> bool {
+        self.files.iter().any(|(f, stamp)| anvil_model::assembly::file_stamp(f) != *stamp)
     }
 }
 
@@ -288,6 +323,7 @@ pub fn part_data(
         ),
         holes,
         file_name: file_name.to_string(),
+        ..PartData::default()
     })
 }
 
@@ -443,10 +479,102 @@ fn hole_data(
 /// Loads and rebuilds the part file at `path` in `configuration` (its saved active one
 /// when `None`) and collects what a drawing needs from it.
 pub fn load_part(path: &Path, configuration: Option<&str>) -> Result<PartData, PartError> {
+    // Taken before reading, so a save during the read is seen as a change later.
+    let stamp = anvil_model::assembly::file_stamp(path);
     let doc = anvil_model::Document::load(path)
         .map_err(|e| PartError(format!("cannot open the part {}: {e}", path.display())))?;
     let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    part_data(&doc, configuration, &name)
+    let mut data = part_data(&doc, configuration, &name)?;
+    data.files = vec![(path.to_path_buf(), stamp)];
+    Ok(data)
+}
+
+/// Loads what a drawing needs from the part or assembly file at `path`; `configuration`
+/// applies to parts only.
+pub fn load_model(path: &Path, configuration: Option<&str>) -> Result<PartData, PartError> {
+    if anvil_model::assembly::is_assembly_path(&path.to_string_lossy()) {
+        load_assembly(path)
+    } else {
+        load_part(path, configuration)
+    }
+}
+
+/// Loads the assembly file at `path`, solves it, and collects what a drawing needs from it
+/// and every file it uses.
+pub fn load_assembly(path: &Path) -> Result<PartData, PartError> {
+    let stamp = anvil_model::assembly::file_stamp(path);
+    let asm = anvil_model::assembly::Assembly::load(path)
+        .map_err(|e| PartError(format!("cannot open the assembly {}: {e}", path.display())))?;
+    let mut parts = anvil_model::assembly::Parts::for_file(path);
+    let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut data = assembly_data(&asm, &mut parts, &name)?;
+    data.files = parts.stamps();
+    data.files.insert(0, (path.to_path_buf(), stamp));
+    Ok(data)
+}
+
+/// What a drawing needs from an assembly, its files read through `parts`: the exact
+/// bodies of every visible part at every depth, placed where the solved assembly puts
+/// them, which component each belongs to, and the bill of materials.
+pub fn assembly_data(
+    asm: &anvil_model::assembly::Assembly,
+    parts: &mut anvil_model::assembly::Parts,
+    file_name: &str,
+) -> Result<PartData, PartError> {
+    let mut asm = asm.clone();
+    asm.solve(parts);
+    let (placed, errors) = asm.placed_parts(parts);
+    let mut data = PartData {
+        file_name: file_name.to_string(),
+        properties: asm.custom_properties.iter().map(|p| (p.name.clone(), p.value.clone())).collect(),
+        skipped: errors.iter().map(|e| format!("{}: {}", e.name, e.error)).collect(),
+        ..PartData::default()
+    };
+    let mut names: HashMap<Vec<u32>, String> = HashMap::new();
+    for p in &placed {
+        names.insert(p.path.clone(), p.name.clone());
+        if p.hidden {
+            continue;
+        }
+        let Ok(part) = parts.get(&p.file, p.configuration.as_deref()) else { continue };
+        let exact = match &part.state.exact {
+            Some(b) if b.is_empty() => continue,
+            Some(b) => b,
+            None => {
+                let why = part_bodies(&part.state).err().map(|e| e.0).unwrap_or_default();
+                return Err(PartError(format!("{}: {why}", p.name)));
+            }
+        };
+        let material = part.doc.material.as_ref();
+        let hatch = HatchPattern::for_material(
+            material.map(|m| m.name.as_str()),
+            material.is_some_and(|m| m.class == anvil_model::material::MaterialClass::Plastic),
+        );
+        let f = anvil_model::exact::frame(&p.placement);
+        for b in exact {
+            data.bodies.push(b.transformed(&f));
+            data.components.push(p.path.clone());
+            data.hatches.push(hatch);
+        }
+    }
+    let bom = AssemblyBom {
+        top: asm.bom(parts, anvil_model::assembly::BomView::TopLevel),
+        parts: asm.bom(parts, anvil_model::assembly::BomView::PartsOnly),
+        indented: asm.bom(parts, anvil_model::assembly::BomView::Indented),
+        names: HashMap::new(),
+    };
+    for r in bom.top.iter().chain(&bom.indented) {
+        for i in &r.instances {
+            if names.contains_key(i) {
+                continue;
+            }
+            if let Some(n) = asm.path_name(parts, i) {
+                names.insert(i.clone(), n);
+            }
+        }
+    }
+    data.bom = Some(AssemblyBom { names, ..bom });
+    Ok(data)
 }
 
 /// The views of a drawing, projected: each view's lines by id, and why any view could not
@@ -458,12 +586,12 @@ pub struct Projected {
 }
 
 /// Projects every view of `drawing` from `bodies`: standard views once per direction,
-/// section views cut from the bodies (hatched with `hatch`), and detail views clipped from
-/// their parents.
+/// section views cut from the bodies (each hatched with its pattern in `hatch`, the last
+/// for bodies past its end), and detail views clipped from their parents.
 pub fn project_views(
     drawing: &Drawing,
     bodies: &[Solid],
-    hatch: HatchPattern,
+    hatch: &[HatchPattern],
     progress: &Progress,
 ) -> Result<Projected, ProjectError> {
     let projection = drawing.sheet.projection;

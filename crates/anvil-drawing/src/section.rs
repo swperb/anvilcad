@@ -204,18 +204,23 @@ fn cutter(def: &SectionDef, lo: DVec3, hi: DVec3) -> Result<Solid, SectionError>
 
 /// The bodies left once the material on the viewer's side of the cutting line is removed.
 pub fn cut_bodies(def: &SectionDef, bodies: &[Solid]) -> Result<Vec<Solid>, SectionError> {
+    Ok(cut_pieces(def, bodies)?.into_iter().map(|(_, s)| s).collect())
+}
+
+/// [`cut_bodies`], with the index in `bodies` each piece was cut from.
+fn cut_pieces(def: &SectionDef, bodies: &[Solid]) -> Result<Vec<(usize, Solid)>, SectionError> {
     let Some((lo, hi)) = bounds(bodies) else {
         return Err(SectionError("the part has no body to cut".into()));
     };
     let tool = cutter(def, lo, hi)?;
     let mut out = Vec::new();
-    for b in bodies {
+    for (i, b) in bodies.iter().enumerate() {
         let kept = boolean::boolean(b, &tool, BoolOp::Subtract).map_err(|e| {
             SectionError(format!(
                 "the part cannot be cut along this line ({e}); move the cutting line a little, off edges and faces"
             ))
         })?;
-        out.extend(kept);
+        out.extend(kept.into_iter().map(|s| (i, s)));
     }
     if out.is_empty() {
         return Err(SectionError(
@@ -284,11 +289,14 @@ fn face_loops(solid: &Solid, face: &anvil_brep::topo::Face, chord: f64) -> Vec<V
 }
 
 /// Projects a section view: cuts the bodies, draws what is left as seen along the arrows
-/// with the line's shoulders left out, and collects the cut faces to hatch.
+/// with the line's shoulders left out, and collects the cut faces to hatch. Each body is
+/// hatched with its pattern in `patterns` (the last one for bodies past its end). Lines
+/// and hatching keep the index of the body they were cut from, so the pieces of one body
+/// are hatched alike.
 pub fn project_section(
     def: &SectionDef,
     bodies: &[Solid],
-    pattern: HatchPattern,
+    patterns: &[HatchPattern],
     progress: &Progress,
 ) -> Result<Result<ViewGeometry, SectionError>, ProjectError> {
     let Some(o) = def.orientation() else {
@@ -296,8 +304,8 @@ pub fn project_section(
             "the cutting line is not square to the view; delete the section and make it again".into(),
         )));
     };
-    let cut = match cut_bodies(def, bodies) {
-        Ok(c) => c,
+    let (from, cut): (Vec<usize>, Vec<Solid>) = match cut_pieces(def, bodies) {
+        Ok(c) => c.into_iter().unzip(),
         Err(e) => return Ok(Err(e)),
     };
     let axes = o.axes();
@@ -316,6 +324,9 @@ pub fn project_section(
         })
     };
     let mut g = hlr::project_except(&cut, &axes, progress, &skip)?;
+    for l in &mut g.lines {
+        l.body = from.get(l.body).copied().unwrap_or(l.body);
+    }
     let chord = 2e-4 * size;
     for (b, fi) in cut_faces(def, &cut, size) {
         let (Some(s), Some(f)) = (cut.get(b), cut.get(b).and_then(|s| s.faces.get(fi))) else { continue };
@@ -324,7 +335,9 @@ pub fn project_section(
             .map(|l| l.into_iter().map(|p| axes.project(p)).collect())
             .collect();
         if !loops.is_empty() {
-            g.hatch.push(HatchArea { loops, body: b, pattern });
+            let body = from.get(b).copied().unwrap_or(b);
+            let pattern = patterns.get(body).or(patterns.last()).copied().unwrap_or_default();
+            g.hatch.push(HatchArea { loops, body, pattern });
         }
     }
     Ok(Ok(g))

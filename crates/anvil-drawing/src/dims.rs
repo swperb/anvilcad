@@ -1184,10 +1184,11 @@ mod tests {
     #[test]
     fn a_line_split_in_two_is_one_pick_and_a_split_circle_is_one_circle() {
         use crate::hlr::{LineKind, ViewLine};
-        let line = |a: DVec2, b: DVec2, kind| ViewLine { kind, path: Path2::Line { a, b } };
+        let line = |a: DVec2, b: DVec2, kind| ViewLine { kind, path: Path2::Line { a, b }, body: 0 };
         let ring = |t0: f64, t1: f64| ViewLine {
             kind: LineKind::Visible,
             path: Path2::Conic { c: DVec2::new(5.0, 5.0), u: DVec2::X * 2.0, v: DVec2::Y * 2.0, t0, t1 },
+            body: 0,
         };
         let g = ViewGeometry {
             hatch: Vec::new(),
@@ -1206,6 +1207,7 @@ mod tests {
                         t0: 0.0,
                         t1: std::f64::consts::FRAC_PI_2,
                     },
+                    body: 0,
                 },
             ],
         };

@@ -101,7 +101,7 @@ pub fn detail_geometry(parent: &ViewGeometry, c: DVec2, r: f64) -> ViewGeometry 
     let mut lines = Vec::new();
     for l in &parent.lines {
         for path in clip_path(&l.path, c, r) {
-            lines.push(ViewLine { kind: l.kind, path });
+            lines.push(ViewLine { kind: l.kind, path, body: l.body });
         }
     }
     ViewGeometry { lines, hatch: parent.hatch.clone(), clip: Some((c, r)) }
@@ -134,7 +134,7 @@ mod tests {
         let Path2::Conic { t0, t1, .. } = parts[0] else { panic!("an arc") };
         assert!((t0 - 2.0 * PI / 3.0).abs() < 1e-9 && (t1 - 4.0 * PI / 3.0).abs() < 1e-9, "{t0} {t1}");
         let g = ViewGeometry {
-            lines: vec![ViewLine { kind: LineKind::Visible, path: line }],
+            lines: vec![ViewLine { kind: LineKind::Visible, path: line, body: 0 }],
             ..ViewGeometry::default()
         };
         let d = detail_geometry(&g, c, 5.0);

@@ -6,6 +6,7 @@
 //! is loaded or changes. Dimensions refer to views by id and to the part's features by
 //! id; their values come from the part every time the views update.
 
+use crate::bom::{Balloon, BomTable};
 use crate::callout::HoleCallout;
 use crate::detail::DetailDef;
 use crate::dims::Dimension;
@@ -19,8 +20,8 @@ use std::path::{Path, PathBuf};
 pub const DRAWING_FORMAT: &str = "anvil-drawing";
 /// Version 2 added dimensions, the title block and the configuration shown; version 3
 /// added section and detail views and hole callouts; version 4 added fillet, chamfer and
-/// revolve model dimensions.
-pub const DRAWING_FORMAT_VERSION: u32 = 4;
+/// revolve model dimensions; version 5 added the BOM table and balloons.
+pub const DRAWING_FORMAT_VERSION: u32 = 5;
 pub const DRAWING_EXT: &str = "anvdrw";
 
 /// What a view is for, which decides its direction and where it sits.
@@ -145,8 +146,9 @@ impl View {
 pub struct Drawing {
     pub format: String,
     pub format_version: u32,
-    /// The part the views show: relative to the drawing's folder, with `/` separators, or
-    /// absolute when the two are on different drives. Empty when no part is set yet.
+    /// The part or assembly the views show: relative to the drawing's folder, with `/`
+    /// separators, or absolute when the two are on different drives. Empty when no model
+    /// is set yet.
     pub model: String,
     pub sheet: Sheet,
     pub views: Vec<View>,
@@ -162,6 +164,11 @@ pub struct Drawing {
     pub title_block: TitleBlock,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callouts: Vec<HoleCallout>,
+    /// The BOM table of an assembly drawing, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom: Option<BomTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub balloons: Vec<Balloon>,
 }
 
 #[derive(Debug)]
@@ -221,6 +228,8 @@ impl Drawing {
             dimensions: Vec::new(),
             title_block: TitleBlock::standard(),
             callouts: Vec::new(),
+            bom: None,
+            balloons: Vec::new(),
         }
     }
 
@@ -310,6 +319,7 @@ impl Drawing {
         self.views.retain(|v| !gone.contains(&v.id));
         self.dimensions.retain(|d| !gone.contains(&d.view));
         self.callouts.retain(|c| !gone.contains(&c.view));
+        self.balloons.retain(|b| !gone.contains(&b.view));
         gone.len()
     }
 
@@ -343,6 +353,24 @@ impl Drawing {
         let id = c.id;
         self.callouts.push(c);
         id
+    }
+
+    /// Adds a balloon and returns its id.
+    pub fn add_balloon(&mut self, mut b: Balloon) -> u32 {
+        b.id = self.next_id;
+        self.next_id += 1;
+        let id = b.id;
+        self.balloons.push(b);
+        id
+    }
+
+    pub fn balloon_mut(&mut self, id: u32) -> Option<&mut Balloon> {
+        self.balloons.iter_mut().find(|b| b.id == id)
+    }
+
+    /// True when the drawing shows an assembly (its model is an `.anvasm` file).
+    pub fn is_assembly(&self) -> bool {
+        anvil_model::assembly::is_assembly_path(&self.model)
     }
 
     pub fn callout_mut(&mut self, id: u32) -> Option<&mut HoleCallout> {
@@ -419,6 +447,7 @@ impl Drawing {
             .map(|v| v.id)
             .chain(d.dimensions.iter().map(|x| x.id))
             .chain(d.callouts.iter().map(|x| x.id))
+            .chain(d.balloons.iter().map(|x| x.id))
             .max();
         d.next_id = d.next_id.max(used.map_or(1, |m| m + 1));
         Ok(d)
@@ -475,7 +504,7 @@ mod tests {
         d.title_block.fields[0].text = "{Description} ({PartNo})".into();
         let text = d.to_json().expect("json");
         assert!(text.contains("\"format\": \"anvil-drawing\""));
-        assert!(text.contains("\"format_version\": 4"));
+        assert!(text.contains("\"format_version\": 5"));
         assert_eq!(Drawing::from_json(&text).expect("read"), d);
     }
 
@@ -486,7 +515,7 @@ mod tests {
         let text = Drawing::default()
             .to_json()
             .expect("json")
-            .replace("\"format_version\": 4", "\"format_version\": 99");
+            .replace("\"format_version\": 5", "\"format_version\": 99");
         assert!(matches!(Drawing::from_json(&text), Err(DrawingFileError::TooNew(99))));
         assert!(matches!(Drawing::from_json("{"), Err(DrawingFileError::Json(_))));
     }
@@ -501,7 +530,7 @@ mod tests {
         assert_eq!(d.title_block, TitleBlock::standard());
         assert!(d.dimensions.is_empty());
         assert_eq!(d.configuration, None);
-        assert!(d.to_json().expect("json").contains("\"format_version\": 4"));
+        assert!(d.to_json().expect("json").contains("\"format_version\": 5"));
     }
 
     #[test]
