@@ -28,13 +28,6 @@ pub fn surfaces(a: &Surface, b: &Surface, tol: f64) -> Result<Ssi> {
 /// hyperbola or parabola) need it: they are returned as the piece reaching past the
 /// box, where [`surfaces`] reports them unsupported.
 pub fn surfaces_within(a: &Surface, b: &Surface, tol: f64, window: Option<(DVec3, DVec3)>) -> Result<Ssi> {
-    // A horn or spindle torus has a pole on its axis and passes through itself there;
-    // nothing here traces curves on one yet (issue #145 added the surface).
-    if a.is_pinched_torus() || b.is_pinched_torus() {
-        return Err(KernelError::Unsupported(
-            "intersecting a horn or spindle torus (one whose tube reaches its axis)".into(),
-        ));
-    }
     if a.coincident(b, tol) {
         return Ok(Ssi::Coincident);
     }
@@ -191,12 +184,34 @@ fn sphere_with(centre: DVec3, radius: f64, other: &Surface, tol: f64) -> Result<
             Ok(Ssi::Curves(crate::ssi::intersect(&sphere, other)?))
         }
         Surface::Torus { frame, major, minor, .. } => {
-            let patch = crate::freeform::torus_patch(frame, *major, *minor)?;
+            if let Some(section) = tube_section(frame, *major, *minor, centre, radius, tol) {
+                return Ok(Ssi::Curves(vec![section]));
+            }
+            let patch = crate::freeform::torus_surface_patch(frame, *major, *minor)?;
             let curves = crate::freeform::intersect(&patch, &sphere)?;
             Ok(if curves.is_empty() { Ssi::None } else { Ssi::Curves(curves) })
         }
         _ => Err(KernelError::Unsupported("intersection of a sphere with this surface".into())),
     }
+}
+
+/// The circle along which a ball of the tube's radius, centred on the tube's centre
+/// circle, touches the torus: the tube's cross-section there. The torus is the envelope
+/// of that ball swung about its axis, so the two meet nowhere else, for a ring torus and
+/// for a horn or spindle one, whose cross-section runs through both poles. `None` when
+/// the ball is not such a ball.
+fn tube_section(t: &Frame, major: f64, minor: f64, centre: DVec3, radius: f64, tol: f64) -> Option<Curve> {
+    if (radius - minor).abs() >= tol {
+        return None;
+    }
+    let l = t.to_local(centre);
+    let rho = DVec2::new(l.x, l.y).length();
+    if l.z.abs() >= tol || (rho - major.abs()).abs() >= tol || rho < tol {
+        return None;
+    }
+    // The cross-section lies in the plane through the axis and the ball's centre.
+    let s = (t.x * l.x + t.y * l.y) / rho;
+    Some(Curve::Circle { frame: Frame { origin: centre, x: s, y: t.z, z: s.cross(t.z) }, radius: minor })
 }
 
 /// A torus with any other surface. Planes across its axis and surfaces of
@@ -258,7 +273,7 @@ fn torus_with(t: &Frame, major: f64, minor: f64, other: &Surface, tol: f64) -> R
         }
     }
     // Off the axis: trace it on the torus written as an exact patch.
-    let patch = crate::freeform::torus_patch(t, major, minor)?;
+    let patch = crate::freeform::torus_surface_patch(t, major, minor)?;
     let curves = crate::freeform::intersect(&patch, other)?;
     Ok(if curves.is_empty() { Ssi::None } else { Ssi::Curves(curves) })
 }
@@ -848,6 +863,37 @@ mod tests {
         for i in 0..16 {
             let p = c.eval(-3.0 + 6.0 * i as f64 / 15.0);
             assert!(a.distance(p) < 1e-9 && b.distance(p) < 1e-9, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn ball_on_the_tube_touches_along_its_section() {
+        // A ball of the tube's radius centred on the tube's centre circle touches the torus
+        // along the tube's cross-section there: for a ring torus, and for an apple, horn
+        // and lemon, where that circle runs through both poles.
+        let frame =
+            Frame::new(DVec3::new(1.0, -2.0, 0.5), DVec3::new(0.0, 1.0, 1.0), DVec3::X).expect("frame");
+        for (major, minor) in [(6.0, 1.5), (1.0, 2.0), (2.0, 2.0), (-1.0, 2.0)] {
+            let torus = Surface::Torus { frame, major, minor, v_mid: 0.0 };
+            let dir = frame.x * 0.6 + frame.y * 0.8;
+            let centre = frame.origin + dir * major.abs();
+            let ball = Surface::Sphere { frame: Frame::world().with_origin(centre), radius: minor };
+            let Ok(Ssi::Curves(cs)) = surfaces(&torus, &ball, 1e-9) else { panic!("{major}: no curves") };
+            assert_eq!(cs.len(), 1);
+            let Curve::Circle { frame: c, radius } = cs[0] else { panic!("not a circle") };
+            assert!((c.origin - centre).length() < 1e-12 && (radius - minor).abs() < 1e-12);
+            // On the ball and the whole torus (past the poles of a pinched one the circle
+            // runs on the other sheet, which the torus's distance does not measure to):
+            // (rho^2 + z^2 + R^2 - r^2)^2 = 4 R^2 rho^2.
+            for k in 0..16 {
+                let p = cs[0].eval(k as f64 * TAU / 16.0);
+                let l = frame.to_local(p);
+                let rho2 = l.x * l.x + l.y * l.y;
+                let lhs = rho2 + l.z * l.z + major * major - minor * minor;
+                assert!((lhs * lhs - 4.0 * major * major * rho2).abs() < 1e-9 && ball.distance(p) < 1e-12);
+            }
+            // In the plane through the axis and the centre.
+            assert!(c.z.dot(frame.z).abs() < 1e-12 && c.z.dot(dir).abs() < 1e-12);
         }
     }
 

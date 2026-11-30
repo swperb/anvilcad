@@ -410,19 +410,44 @@ impl SplineSurface {
             }
         }
         coarse.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut best = (f64::INFINITY, 0usize);
+        // The nearest sample, and the nearest that is not where the patch pinches to a
+        // point (a pole, as on a horn or spindle torus's sheet): from a pole every
+        // direction looks the same to the search, which can set off down the wrong side.
+        let size = (g.points[0] - g.points[at(ns, nt)]).length().max(1.0);
+        let pinched = |i: usize, j: usize| {
+            let k = at(i, j);
+            let near = |a: usize| (g.points[a] - g.points[k]).length() <= 1e-12 * size;
+            (i > 0 && near(at(i - 1, j)))
+                || (i < ns && near(at(i + 1, j)))
+                || (j > 0 && near(at(i, j - 1)))
+                || (j < nt && near(at(i, j + 1)))
+        };
+        let mut best = (f64::INFINITY, 0usize, 0usize, 0usize);
+        let mut clear = (f64::INFINITY, 0usize);
         for &(_, ci, cj) in coarse.iter().take(3) {
             for i in ci.saturating_sub(stride)..=(ci + stride).min(ns) {
                 for j in cj.saturating_sub(stride)..=(cj + stride).min(nt) {
                     let k = at(i, j);
                     let dk = d(k);
                     if dk < best.0 {
-                        best = (dk, k);
+                        best = (dk, k, i, j);
+                    }
+                    if dk < clear.0 && !pinched(i, j) {
+                        clear = (dk, k);
                     }
                 }
             }
         }
-        self.refine(p, g.params[best.1])
+        let st = self.refine(p, g.params[best.1]);
+        if clear.1 == best.1 || clear.0.is_infinite() || !pinched(best.2, best.3) {
+            return st;
+        }
+        let other = self.refine(p, g.params[clear.1]);
+        if (self.eval_st(other) - p).length_squared() < (self.eval_st(st) - p).length_squared() {
+            other
+        } else {
+            st
+        }
     }
 
     /// Like [`Self::closest`], starting from `seed` (the answer for a point nearby), and

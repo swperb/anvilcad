@@ -1080,3 +1080,44 @@ fn face_locator_rays_are_hidden_by_crossed_faces_only() {
     assert!(loc.ray_blocked(DVec3::new(-20.0, 4.999, 5.0), DVec3::X, 1e-6));
     assert!(!loc.ray_blocked(DVec3::new(-20.0, 5.001, 5.0), DVec3::X, 1e-6));
 }
+
+#[test]
+fn ball_swung_across_its_own_center_line() {
+    // brep-bench's swept/ball-swung-across-its-own-center-line: a ball of radius 2 about
+    // (1, 0, 0) turned 120 degrees about the z axis, which passes through it. Built as the
+    // bench's AnvilCAD runner builds it: the ball's half-plane section on the far side of
+    // the axis (the apple of a spindle torus, part turned) united with the ball at each end.
+    // Each ball touches the tube along the tube's cross-section, through both poles.
+    let a = (0.5f64).acos();
+    let half = Loop2::new(vec![
+        Segment::Arc { center: DVec2::new(1.0, 0.0), radius: 2.0, start: -(PI - a), sweep: 2.0 * (PI - a) },
+        Segment::Line { a: DVec2::new(0.0, 3f64.sqrt()), b: DVec2::new(0.0, -(3f64.sqrt())) },
+    ]);
+    let xz = Frame { origin: DVec3::ZERO, x: DVec3::X, y: DVec3::Z, z: DVec3::NEG_Y };
+    let reg = build_regions(&[half]).expect("region");
+    let fan =
+        crate::revolve::revolve(&xz, &reg[0], DVec2::ZERO, DVec2::Y, -120f64.to_radians()).expect("fan");
+    let (s, c) = 120f64.to_radians().sin_cos();
+    let turn =
+        Frame { origin: DVec3::ZERO, x: DVec3::new(c, s, 0.0), y: DVec3::new(-s, c, 0.0), z: DVec3::Z };
+    let b = ball(DVec3::X, 2.0);
+    let one = |r: Result<Vec<Solid>>| {
+        let mut r = r.expect("union");
+        assert_eq!(r.len(), 1);
+        r.remove(0)
+    };
+    let u = one(boolean(&fan, &b, BoolOp::Union));
+    let u = one(boolean(&u, &b.transformed(&turn), BoolOp::Union));
+    assert_eq!(check::genus(&u).expect("valid"), 0);
+    // Two balls and the tube between them; the caps of the turned disc lie inside the
+    // balls and are gone.
+    assert_eq!(u.faces.iter().filter(|f| f.surface.is_pinched_torus()).count(), 2);
+    assert_eq!(u.faces.iter().filter(|f| matches!(f.surface, Surface::Sphere { .. })).count(), 2);
+    let mesh = tess::tessellate(&u, &TessParams { chord: 1e-3, max_angle: 0.02 }).expect("tess");
+    assert!(mesh.is_watertight());
+    assert!(close(mass::properties(&mesh).volume, 59.3331943709, 1e-3));
+    // The bench's values: OCCT's and another kernel's, which agree to 1e-9.
+    let m = mass::exact_properties(&u).expect("exact");
+    assert!(close(m.volume, 59.3331943709, 1e-8), "volume {}", m.volume);
+    assert!(close(m.area, 75.5328704821, 1e-8), "area {}", m.area);
+}

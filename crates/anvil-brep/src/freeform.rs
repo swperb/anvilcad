@@ -79,6 +79,65 @@ pub fn torus_patch(frame: &crate::geom::Frame, major: f64, minor: f64) -> Result
     SplineSurface::new((2, 2), knots.clone(), knots, (9, 9), points, weights)
 }
 
+/// The sheet of a horn or spindle torus (one whose tube reaches its axis, `major <=
+/// minor`) that its faces lie on, as an exact rational B-spline patch: the arc of the
+/// tube from one pole to the other on the `major` side (`major + minor cos v >= 0`),
+/// swept round the axis. Unlike [`torus_patch`] it does not pass through itself, and it
+/// pinches to a point at each pole, on its edges at the first and last `t`.
+pub fn torus_sheet_patch(frame: &crate::geom::Frame, major: f64, minor: f64) -> Result<SplineSurface> {
+    use std::f64::consts::FRAC_PI_2;
+    if !(minor > 0.0 && major <= minor && major >= -minor) {
+        return Err(KernelError::Unsupported("the torus's tube does not reach its axis".into()));
+    }
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ];
+    let ring_knots = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+    // The tube's arc from pole to pole, in pieces of at most a quarter turn: each a
+    // rational quadratic with its middle control point where the end tangents meet.
+    let c = (-major / minor).acos();
+    let pieces = ((2.0 * c / FRAC_PI_2).ceil() as usize).max(1);
+    let step = 2.0 * c / pieces as f64;
+    let mut tube = Vec::with_capacity(2 * pieces + 1);
+    let mut tube_knots = vec![0.0; 3];
+    for k in 0..pieces {
+        let a = -c + step * k as f64;
+        let (mid, half) = (a + 0.5 * step, 0.5 * step);
+        tube.push((a.cos(), a.sin(), 1.0));
+        tube.push((mid.cos() / half.cos(), mid.sin() / half.cos(), half.cos()));
+        if k + 1 < pieces {
+            tube_knots.extend([(k + 1) as f64; 2]);
+        }
+    }
+    tube.push((c.cos(), c.sin(), 1.0));
+    tube_knots.extend([pieces as f64; 3]);
+    let mut points = Vec::with_capacity(ring.len() * tube.len());
+    let mut weights = Vec::with_capacity(ring.len() * tube.len());
+    for &(ax, ay, wa) in &ring {
+        for &(cx, cy, wt) in &tube {
+            let rho = major + minor * cx;
+            points.push(frame.origin + (frame.x * ax + frame.y * ay) * rho + frame.z * (minor * cy));
+            weights.push(wa * wt);
+        }
+    }
+    SplineSurface::new((2, 2), ring_knots, tube_knots, (ring.len(), tube.len()), points, weights)
+}
+
+/// The patch the tracer follows a torus's curves on: the whole torus for a ring torus,
+/// the sheet its faces lie on for a horn or spindle one.
+pub fn torus_surface_patch(frame: &crate::geom::Frame, major: f64, minor: f64) -> Result<SplineSurface> {
+    if major <= minor { torus_sheet_patch(frame, major, minor) } else { torus_patch(frame, major, minor) }
+}
+
 /// The intersection curves of patch `p` with surface `q`.
 pub fn intersect(p: &SplineSurface, q: &Surface) -> Result<Vec<Curve>> {
     let tracer = Tracer::new(p, q);
@@ -655,6 +714,56 @@ mod tests {
                 let x =
                     p.eval_st(DVec2::new(s0 + (s1 - s0) * i as f64 / 20.0, t0 + (t1 - t0) * j as f64 / 20.0));
                 assert!(torus.distance(x) < 1e-12, "{x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn torus_sheet_patch_is_exact_and_pinched_at_the_poles() {
+        // Horn, apple and lemon: every sample lies on the face's own sheet (the torus's
+        // distance measures to that sheet alone), and the patch's first and last rows are
+        // the poles, on the axis.
+        let frame =
+            Frame::new(DVec3::new(1.0, 2.0, 3.0), DVec3::new(1.0, 1.0, 1.0), DVec3::X).expect("frame");
+        for (major, minor) in [(5.0, 5.0), (3.0, 5.0), (-3.0, 5.0), (0.0, 2.0)] {
+            let p = torus_sheet_patch(&frame, major, minor).expect("patch");
+            let torus = Surface::Torus { frame, major, minor, v_mid: 0.0 };
+            let ((s0, s1), (t0, t1)) = p.domain();
+            for i in 0..=40 {
+                for j in 0..=40 {
+                    let st = DVec2::new(s0 + (s1 - s0) * i as f64 / 40.0, t0 + (t1 - t0) * j as f64 / 40.0);
+                    let x = p.eval_st(st);
+                    assert!(torus.distance(x) < 1e-12, "{major} {minor} {x:?}");
+                }
+            }
+            let h = (minor * minor - major * major).sqrt();
+            for (t, z) in [(t0, -h), (t1, h)] {
+                for i in 0..=8 {
+                    let x = p.eval_st(DVec2::new(s0 + (s1 - s0) * i as f64 / 8.0, t));
+                    assert!((x - (frame.origin + frame.z * z)).length() < 1e-12, "{x:?}");
+                }
+            }
+        }
+        assert!(torus_sheet_patch(&frame, 6.0, 1.5).is_err());
+    }
+
+    #[test]
+    fn closest_point_beside_a_pole() {
+        // Points just off the lemon's pole, round it on every side: the foot is found, not
+        // the pole the nearest sample sits on.
+        let frame = Frame::world();
+        let p = torus_sheet_patch(&frame, -3.0, 5.0).expect("patch");
+        let torus = Surface::Torus { frame, major: -3.0, minor: 5.0, v_mid: 0.0 };
+        for k in 0..12 {
+            let u = k as f64 * std::f64::consts::TAU / 12.0;
+            for s in [0.05, 0.3, 0.6] {
+                // `s` along the tube from the pole at the top, `u` round the axis.
+                let v = (0.6f64).acos() - s / 5.0;
+                let rho = -3.0 + 5.0 * v.cos();
+                let x = DVec3::new(rho * u.cos(), rho * u.sin(), 5.0 * v.sin());
+                assert!(torus.distance(x) < 1e-12);
+                let foot = p.eval_st(p.closest(x));
+                assert!((foot - x).length() < 1e-9, "{u} {s}: {foot:?} for {x:?}");
             }
         }
     }

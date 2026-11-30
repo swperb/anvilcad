@@ -410,21 +410,139 @@ fn pinched_tori_mirror_scale_and_refuse_the_rest() {
     measures(&m, v, a);
     let s = crate::scale::scaled(&lemon, DVec3::ZERO, &Frame::world(), [2.0; 3]).expect("scale");
     measures(&s, 8.0 * v, 4.0 * a);
-    // What does not handle a horn or spindle torus yet says so.
-    let block = crate::extrude::extrude(
-        &Frame::world(),
-        &region(&[polygon(&pts(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]))]),
-        0.0,
-        1.0,
-    )
-    .expect("block");
+    // What does not handle a horn or spindle torus yet says so (#196).
     let unsupported = |r: Result<Vec<Solid>>| matches!(r, Err(KernelError::Unsupported(_)));
-    assert!(unsupported(crate::boolean::boolean(&lemon, &block, crate::boolean::BoolOp::Union)));
-    assert!(unsupported(crate::boolean::boolean(&block, &lemon, crate::boolean::BoolOp::Subtract)));
     let apple = turn(&axis_to_axis(3.0, 5.0), TAU);
     let equator = crate::blend::edge_near(&apple, DVec3::new(8.0, 0.0, 0.0), 1e-6).expect("equator");
     assert!(unsupported(crate::blend::blend_edge(&apple, equator, crate::blend::Blend::Fillet(0.5), 1, 0)));
     let grown = crate::offset::offset_faces(&apple, &vec![0.5; apple.faces.len()]);
     assert!(matches!(grown, Err(KernelError::Unsupported(_))), "{grown:?}");
     assert!(crate::shell::shell(&apple, &[0], 0.5).is_err());
+}
+
+/// The block from `lo` to `hi`.
+fn block(lo: DVec3, hi: DVec3) -> Solid {
+    crate::extrude::extrude(
+        &Frame::world().with_origin(DVec3::new(0.0, 0.0, lo.z)),
+        &region(&[polygon(&pts(&[(lo.x, lo.y), (hi.x, lo.y), (hi.x, hi.y), (lo.x, hi.y)]))]),
+        0.0,
+        hi.z - lo.z,
+    )
+    .expect("block")
+}
+
+/// The cylinder of `radius` whose axis runs along `dir` through `centre`, 20 long.
+fn rod(centre: DVec3, dir: DVec3, radius: f64) -> Solid {
+    let hint = if dir.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+    let f = Frame::new(centre - dir * 10.0, dir, hint).expect("frame");
+    let r = region(&[Loop2::new(vec![Segment::circle(DVec2::ZERO, radius)])]);
+    crate::extrude::extrude(&f, &r, 0.0, 20.0).expect("rod")
+}
+
+/// The one body a boolean leaves, checked valid.
+fn one(r: Result<Vec<Solid>>) -> Solid {
+    let mut r = r.expect("boolean");
+    assert_eq!(r.len(), 1);
+    check::validate(&r[0]).expect("valid");
+    r.remove(0)
+}
+
+/// Simpson's rule with `n` (even) panels.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
+    let h = (b - a) / n as f64;
+    let inner: f64 = (1..n).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + h * i as f64)).sum();
+    h / 3.0 * (f(a) + f(b) + inner)
+}
+
+#[test]
+fn pinched_tori_in_booleans() {
+    use crate::boolean::{BoolOp, boolean};
+    // The lemon and apple of the spindle torus with middle circle 3 and tube 5, about
+    // the y axis; t = acos(3 / 5). Their poles are (0, +-4, 0).
+    let t = (0.6f64).acos();
+    let lemon = turn(&axis_to_axis(-3.0, 5.0), TAU);
+    let (vl, al) = (TAU * (236.0 / 3.0 - 75.0 * t), 20.0 * PI * (4.0 - 3.0 * t));
+    let apple = turn(&axis_to_axis(3.0, 5.0), TAU);
+    let (va, aa) = (TAU * (75.0 * (PI - t) + 236.0 / 3.0), 20.0 * PI * (3.0 * (PI - t) + 4.0));
+    let big = 20.0;
+
+    // Cut across the axis through the middle: half the lemon, and a disc of radius 2.
+    let half =
+        one(boolean(&lemon, &block(DVec3::new(-big, 0.0, -big), DVec3::splat(big)), BoolOp::Intersect));
+    measures(&half, 0.5 * vl, 0.5 * al + 4.0 * PI);
+    // Cut along the axis: half the apple, and the turned disc's part x >= 0 on each side
+    // of the axis, one face pinched at both poles.
+    let cap = 25.0 * PI - (25.0 * t - 12.0);
+    let half =
+        one(boolean(&apple, &block(DVec3::new(0.0, -big, -big), DVec3::splat(big)), BoolOp::Intersect));
+    measures(&half, 0.5 * va, 0.5 * aa + 2.0 * cap);
+
+    // Drilled along the axis with radius 1, taking both poles. What the drill takes from
+    // the lemon is the part within 1 of the axis: with w = rho + 3, the integral of
+    // 4 pi (w - 3) sqrt(25 - w^2) from 3 to 4; from the apple, with w = rho - 3, that of
+    // 4 pi (w + 3) sqrt(25 - w^2) from -3 to -2. The surface lost is the band of the
+    // tube's circle (5, angle a from its centre) within 1 of the axis, 2 pi rho 5 da on
+    // each side; the bore adds 2 pi times its length, 6 in the lemon, 2 sqrt(21) in the
+    // apple.
+    let ring = |w: f64, k: f64| {
+        -(25.0 - w * w).powf(1.5) / 3.0 + k * (0.5 * w * (25.0 - w * w).sqrt() + 12.5 * (w / 5.0).asin())
+    };
+    let (p1, p2) = ((0.8f64).acos(), (0.6f64).acos());
+    let drilled = one(boolean(&lemon, &rod(DVec3::ZERO, DVec3::Y, 1.0), BoolOp::Subtract));
+    assert_eq!(check::genus(&drilled).expect("valid"), 1);
+    measures(
+        &drilled,
+        vl - 4.0 * PI * (ring(4.0, -3.0) - ring(3.0, -3.0)),
+        al - 20.0 * PI * (1.0 - 3.0 * (p2 - p1)) + TAU * 6.0,
+    );
+    let (q1, q2) = ((-0.6f64).acos(), (-0.4f64).acos());
+    let drilled = one(boolean(&apple, &rod(DVec3::ZERO, DVec3::Y, 1.0), BoolOp::Subtract));
+    assert_eq!(check::genus(&drilled).expect("valid"), 1);
+    measures(
+        &drilled,
+        va - 4.0 * PI * (ring(-2.0, 3.0) - ring(-3.0, 3.0)),
+        aa - 20.0 * PI * ((3.0 * q1 + 5.0 * q1.sin()) - (3.0 * q2 + 5.0 * q2.sin()))
+            + TAU * 2.0 * 21f64.sqrt(),
+    );
+
+    // Split by the plane x = 1, along the axis but off it: traced on the lemon. The
+    // section has area S, the integral over |z| <= sqrt 3 of the chord
+    // 2 sqrt(25 - (sqrt(1 + z^2) + 3)^2); the part past the plane has volume the
+    // integral of such sections from x = 1 to 2. Both by Simpson's rule, on
+    // substitutions that leave the integrands smooth at the ends.
+    let section = |x: f64, n: usize| {
+        let h = (4.0 - x * x).max(0.0).sqrt();
+        let chord = |z: f64| 2.0 * (25.0 - ((x * x + z * z).sqrt() + 3.0).powi(2)).max(0.0).sqrt();
+        simpson(|a: f64| chord(h * a.sin()) * h * a.cos(), -0.5 * PI, 0.5 * PI, n)
+    };
+    let s = section(1.0, 4000);
+    let beyond = simpson(|u: f64| section(2.0 - u * u, 800) * 2.0 * u, 0.0, 1.0, 800);
+    let x1 = block(DVec3::splat(-big), DVec3::new(1.0, big, big));
+    let near = one(boolean(&lemon, &x1, BoolOp::Intersect));
+    let far = one(boolean(&lemon, &x1, BoolOp::Subtract));
+    let (mn, mf) =
+        (mass::exact_properties(&near).expect("exact"), mass::exact_properties(&far).expect("exact"));
+    assert!(close(mf.volume, beyond, 1e-8), "{} vs {beyond}", mf.volume);
+    assert!(close(mn.volume, vl - beyond, 1e-8), "{} vs {}", mn.volume, vl - beyond);
+    assert!(close(mn.area + mf.area, al + 2.0 * s, 1e-8), "{} vs {}", mn.area + mf.area, al + 2.0 * s);
+    assert!(close(volume(&far), beyond, 1e-3));
+
+    // A rod through the apple's pole, across the axis: the curve runs through the pole.
+    // What it takes and what it leaves make up the apple.
+    let pin = rod(DVec3::new(0.0, 4.0, 0.8), DVec3::X, 0.8);
+    let (kept, taken) =
+        (one(boolean(&apple, &pin, BoolOp::Subtract)), one(boolean(&apple, &pin, BoolOp::Intersect)));
+    let (mk, mt) =
+        (mass::exact_properties(&kept).expect("exact"), mass::exact_properties(&taken).expect("exact"));
+    assert!(close(mk.volume + mt.volume, va, 1e-8), "{} vs {va}", mk.volume + mt.volume);
+    assert!(close(volume(&taken), mt.volume, 1e-3));
+
+    // Two lemons, the second turned to lie along z and moved 2 along x: lemon meets
+    // lemon off both axes. Union and common part make up the two, in volume and area.
+    let m = Frame { origin: DVec3::new(2.0, 0.0, 0.0), x: DVec3::X, y: DVec3::Z, z: DVec3::NEG_Y };
+    let other = lemon.transformed(&m);
+    let u = mass::exact_properties(&one(boolean(&lemon, &other, BoolOp::Union))).expect("exact");
+    let c = mass::exact_properties(&one(boolean(&lemon, &other, BoolOp::Intersect))).expect("exact");
+    assert!(close(u.volume + c.volume, 2.0 * vl, 1e-8), "{} vs {}", u.volume + c.volume, 2.0 * vl);
+    assert!(close(u.area + c.area, 2.0 * al, 1e-8), "{} vs {}", u.area + c.area, 2.0 * al);
 }
