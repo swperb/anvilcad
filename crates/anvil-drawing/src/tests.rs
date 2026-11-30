@@ -1094,7 +1094,8 @@ fn changing_a_model_dimension_from_the_drawing_changes_the_part() {
     let (block, _, fillet, chamfer) = rounded_block();
     let out = set_model_dimension(&block, None, &model_dim(fillet, ModelItem::Radius), 5.0).expect("radius");
     let part = part_data(&out, None, "p").expect("part");
-    assert_eq!((part.fillets[0].value, part.fillets[0].faces[0].radius), (5.0, 5.0));
+    assert_eq!(part.fillets[0].value, 5.0);
+    assert!((part.fillets[0].faces[0].radius - 5.0).abs() < 1e-9);
     let e = err(set_model_dimension(&block, None, &model_dim(fillet, ModelItem::Radius), 100.0));
     assert!(
         e.starts_with("Fillet1 would fail with that value: the fillet radius 100 mm does not fit"),

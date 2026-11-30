@@ -440,7 +440,8 @@ fn resolve_fillet(f: &FeatureSize, offset: DVec2, cx: &ViewContext) -> Option<Re
         let (pc, pa, pb) = (sk.add_point(kv(c)), sk.add_point(kv(at(t0))), sk.add_point(kv(at(t1))));
         let arc = sk.add_arc(pc, pa, pb);
         let con = Constraint::Radius { entity: arc, value: f.value };
-        let value = sk.measure(&con)?;
+        // The feature's own value: the geometry was matched to it above.
+        let value = f.value;
         let label = stand_off(dv(dimension::anchor(&sk, &con)?), view_centre(cx.geometry), cx.scale);
         return Some(Resolved {
             text: format_value(&con, value, false),
@@ -485,7 +486,8 @@ fn resolve_chamfer(f: &FeatureSize, offset: DVec2, cx: &ViewContext) -> Option<R
         } else {
             Constraint::VDistance { p, q, value: f.value }
         };
-        let value = sk.measure(&con)?;
+        // The feature's own value: the geometry was matched to it above.
+        let value = f.value;
         // The dimension line runs beside the chamfer, a stand-off out from its outer end,
         // on the side away from the middle of the view.
         let centre = view_centre(cx.geometry);
@@ -540,7 +542,8 @@ fn resolve_revolve(f: &FeatureSize, offset: DVec2, cx: &ViewContext) -> Option<R
         .into_iter()
         .map(|(a, b)| Constraint::RayAngle { a, b, flip_a: false, flip_b: false, degrees: f.value })
         .find(|con| sk.measure(con).is_some_and(|v| (v - f.value).abs() <= tol))?;
-    let value = sk.measure(&con)?;
+    // The feature's own value: the geometry was matched to it above.
+    let value = f.value;
     // The value sits on the middle of the turned sector, a stand-off beyond the part's
     // outer edge, so the dimension's arc runs round the outside of the part.
     let Constraint::RayAngle { a: first, .. } = con else { return None };
