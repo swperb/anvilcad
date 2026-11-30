@@ -479,9 +479,9 @@ impl AnvilApp {
             painter.circle_stroke(
                 a + (b - a) * 0.5,
                 9.0,
-                Stroke::new(if selected { 2.0 } else { 1.5 }, color),
+                Stroke::new(if selected { 2.0_f32 } else { 1.5_f32 }, color),
             );
-            painter.line_segment([a, b], Stroke::new(if selected { 2.5 } else { 1.5 }, color));
+            painter.line_segment([a, b], Stroke::new(if selected { 2.5_f32 } else { 1.5_f32 }, color));
             painter.circle_filled(a, if selected { 3.5 } else { 2.5 }, color);
             painter.circle_filled(b, if selected { 3.5 } else { 2.5 }, color);
             if selected {
@@ -492,7 +492,7 @@ impl AnvilApp {
                     back,
                     4.0,
                     pal.float_fill,
-                    Stroke::new(1.0, pal.border),
+                    Stroke::new(1.0_f32, pal.border),
                     egui::StrokeKind::Inside,
                 );
                 painter.galley(at, galley, pal.text);
