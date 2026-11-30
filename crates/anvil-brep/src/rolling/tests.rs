@@ -1193,3 +1193,86 @@ fn rim_round_over_a_blended_lug_too_tall_is_refused() {
     let err = crate::blend::blend_chain(&s, &rim, Blend::Fillet(14.0), 1).expect_err("too tall");
     assert!(matches!(err, KernelError::BlendTooLarge { size: 14.0, .. }), "{err:?}");
 }
+
+/// brep-bench's `spline-boss-rim` outline: the closed periodic uniform cubic B-spline on
+/// eight control points, a bean dented at the top, as its eight Bezier spans.
+fn spline_bean() -> Loop2 {
+    let c = [(-10., -5.), (0., -7.), (10., -5.), (12., 4.), (4., 7.), (0., 3.), (-4., 7.), (-12., 4.)]
+        .map(|(x, y)| DVec2::new(x, y));
+    let n = c.len();
+    Loop2::new(
+        (0..n)
+            .map(|i| {
+                let (p0, p1, p2, p3) = (c[(i + n - 1) % n], c[i], c[(i + 1) % n], c[(i + 2) % n]);
+                Segment::Cubic {
+                    p: [
+                        (p0 + p1 * 4. + p2) / 6.,
+                        (p1 * 2. + p2) / 3.,
+                        (p1 + p2 * 2.) / 3.,
+                        (p1 + p2 * 4. + p3) / 6.,
+                    ],
+                }
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn rim_round_on_a_spline_prism() {
+    // #218 (brep-bench's fillet/spline-boss-rim): the ball's foot on each span's side lies
+    // on that patch's edge at the joins, where a first-order one-sided difference tilted
+    // the patch's tangents. The rates at every join were off, the refinement only halved
+    // the error at each split there, and the round ran for 90 s before refusing.
+    let s = prism(&[spline_bean()], &Frame::world(), 0.0, 6.0);
+    let rim = top_rim(&s, 6.0);
+    assert_eq!(rim.len(), 8);
+    let r = 1.0;
+    let out = crate::blend::blend_chain(&s, &rim, Blend::Fillet(r), 1).expect("rim round");
+    assert_eq!(out.len(), 1);
+    check::validate(&out[0]).expect("valid");
+    // brep-bench's closed form. The spline's area is 6463/30 (Green's theorem on its
+    // spans) and its length L is by quadrature. The round takes the corner section
+    // (1 - pi/4) r^2 off along the rim at its centroid, c = r (10 - 3 pi) / (12 - 3 pi)
+    // in from the side, whose path is L - 2 pi c, as the rim turns once in all. That holds
+    // through the dent, where the rim turns the other way.
+    let (area, l) = (6463.0 / 30.0, 56.673_090_177_080_546);
+    let c = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let want = 6.0 * area - (1.0 - PI / 4.0) * r * r * (l - 2.0 * PI * c);
+    assert!((want - 1_280.739_036_317_494_8).abs() < 1e-9, "{want}");
+    let want_area = 2.0 * area + 6.0 * l + (PI / 2.0 - 2.0) * r * l + (3.0 - PI) * PI * r * r;
+    assert!((want_area - 746.136_082_812_943).abs() < 1e-9, "{want_area}");
+    let m = mass::exact_properties(&out[0]).expect("measure");
+    assert!(((m.volume - want) / want).abs() < 1e-8, "volume {} against {want}", m.volume);
+    assert!(((m.area - want_area) / want_area).abs() < 1e-8, "area {} against {want_area}", m.area);
+}
+
+#[test]
+fn chamfer_on_a_spline_prism() {
+    // brep-bench's chamfer/spline-boss-rim: the bevel's triangle, c^2 / 2, at its
+    // centroid c / 3 in from the side.
+    let s = prism(&[spline_bean()], &Frame::world(), 0.0, 6.0);
+    let rim = top_rim(&s, 6.0);
+    let c = 1.0;
+    let out = crate::blend::blend_chain(&s, &rim, Blend::Chamfer(c), 1).expect("rim chamfer");
+    assert_eq!(out.len(), 1);
+    let (area, l) = (6463.0 / 30.0, 56.673_090_177_080_546);
+    let want = 6.0 * area - 0.5 * c * c * (l - 2.0 * PI * c / 3.0);
+    let v = mass::exact_properties(&out[0]).expect("measure").volume;
+    assert!(((v - want) / want).abs() < 1e-8, "volume {v} against {want}");
+}
+
+#[test]
+fn refinement_that_stops_converging_is_refused_early() {
+    // A round's error falls 2 to 16 times at each split; one that stays put (at the
+    // sections' noise, as #218's joins reached) stalls, and three stalls in a row refuse
+    // it.
+    let mut strikes = 0;
+    for _ in 0..STALLS {
+        strikes = stalls(2e-7, 1.9e-7, 1.0 / 1024.0, strikes);
+    }
+    assert_eq!(strikes, STALLS);
+    // Converging, even slowly, or coarse intervals still finding their way, never stall.
+    assert_eq!(stalls(1e-5, 1e-5 / 16.0, 1.0 / 128.0, 2), 0);
+    assert_eq!(stalls(1e-5, 0.5e-5, 1.0 / 128.0, 2), 0);
+    assert_eq!(stalls(1e-5, 1e-5, 1.0 / 8.0, 2), 0);
+}
