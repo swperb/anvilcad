@@ -32,6 +32,7 @@ pub mod section;
 pub mod step;
 pub mod sweep;
 pub mod thin;
+pub mod variable_size;
 
 pub use bodies::{
     BodyRef, CombineFeature, CombineOp, DeleteBodyFeature, MoveCopyFeature, ScaleAbout, ScaleFeature,
@@ -451,6 +452,7 @@ mod exact_shell {
             radius: Dim::Value(5.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         let top = FaceId { feature: base, index: FaceId::END_CAP };
         let shell = doc
@@ -518,6 +520,7 @@ mod exact_round_fillets {
             radius: Dim::Value(1.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         let st = doc.rebuild();
         assert!(st.errors.is_empty(), "{:?}", st.errors);
@@ -585,6 +588,7 @@ mod exact_rolling_fillets {
             radius: Dim::Value(1.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         let st = doc.rebuild();
         assert_eq!(st.faceted_from, None);
@@ -656,6 +660,7 @@ mod exact_freeform_chamfers {
             distance: Dim::Value(1.0),
             kind: ChamferKind::EqualDistance,
             tangent_propagation: false,
+            variable: None,
         }));
         let st = doc.rebuild();
         assert_eq!(st.faceted_from, None);
@@ -695,6 +700,7 @@ mod chamfer_kinds {
             distance: Dim::Value(distance),
             kind,
             tangent_propagation: false,
+            variable: None,
         }));
         (doc, id)
     }
@@ -870,6 +876,7 @@ mod exact_rolling_runs {
             radius: Dim::Value(1.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         let st = doc.rebuild();
         assert_eq!(st.faceted_from, None);
@@ -987,6 +994,7 @@ mod fillet_profiles {
             radius: Dim::Value(2.0),
             profile,
             tangent_propagation: false,
+            variable: None,
         }));
         (doc, id)
     }
@@ -1135,6 +1143,7 @@ mod tangent_propagation {
                     distance: Dim::Value(1.0),
                     kind: ChamferKind::EqualDistance,
                     tangent_propagation: propagate,
+                    variable: None,
                 })
             } else {
                 FeatureKind::Fillet(FilletFeature {
@@ -1142,6 +1151,7 @@ mod tangent_propagation {
                     radius: Dim::Value(1.0),
                     profile: FilletProfile::Circular,
                     tangent_propagation: propagate,
+                    variable: None,
                 })
             });
             let st = doc.rebuild();
@@ -1184,6 +1194,7 @@ mod tangent_propagation {
                 radius: Dim::Value(r),
                 profile: FilletProfile::Circular,
                 tangent_propagation: true,
+                variable: None,
             }));
         }
         let st = doc.rebuild();
@@ -1205,6 +1216,7 @@ mod tangent_propagation {
             radius: Dim::Value(1.0),
             profile: FilletProfile::Circular,
             tangent_propagation: true,
+            variable: None,
         }));
         let mut json: serde_json::Value = serde_json::from_str(&doc.to_json().unwrap()).expect("json");
         fn strip(v: &mut serde_json::Value) {
@@ -1261,6 +1273,7 @@ mod exact_ball_corners {
             radius: Dim::Value(1.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         let st = doc.rebuild();
         assert!(st.errors.is_empty(), "{:?}", st.errors);

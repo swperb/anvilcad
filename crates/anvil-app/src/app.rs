@@ -24,6 +24,7 @@ mod interference;
 use configs::{ConfigUi, Manager};
 mod navigation;
 mod scripting;
+mod variable_size;
 pub use scripting::BUILTIN_COMMANDS;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,6 +158,8 @@ pub struct AnvilApp {
     /// and picked from.
     pick_body: Option<PickBody>,
     hover_edge: Option<EdgeRef>,
+    /// The Variable size list of the fillet or chamfer being edited.
+    variable_ui: variable_size::VariableUi,
     /// `Some` when file dialogs are answered by a script instead of the native dialog
     /// (the headless harness): each answer is a path, or `None` for Cancel.
     scripted_dialogs: Option<VecDeque<Option<PathBuf>>>,
@@ -251,6 +254,7 @@ impl AnvilApp {
             view_rect: egui::Rect::NOTHING,
             pick_body: None,
             hover_edge: None,
+            variable_ui: Default::default(),
             scripted_dialogs: None,
             dialog_log: Vec::new(),
             measure: None,
@@ -1276,6 +1280,7 @@ impl AnvilApp {
                 distance: Dim::Value(1.0),
                 kind: ChamferKind::EqualDistance,
                 tangent_propagation: true,
+                variable: None,
             })
         } else {
             FeatureKind::Fillet(FilletFeature {
@@ -1283,6 +1288,7 @@ impl AnvilApp {
                 radius: Dim::Value(2.0),
                 profile: FilletProfile::Circular,
                 tangent_propagation: true,
+                variable: None,
             })
         };
         let id = self.doc.add_feature(kind);
@@ -2133,6 +2139,8 @@ impl AnvilApp {
                     _ => 0,
                 };
                 let mut edit_positions = false;
+                let pick = self.pick_body.as_ref().map(|p| (&p.solid, p.edges.as_slice()));
+                let vui = &mut self.variable_ui;
                 let Some(f) = self.doc.feature_mut(id) else {
                     self.editor = None;
                     return;
@@ -2427,6 +2435,18 @@ impl AnvilApp {
                             fl.edges.clear();
                             changed = true;
                         }
+                        ui.separator();
+                        changed |= variable_size::editor(
+                            ui,
+                            vui,
+                            id,
+                            &mut fl.variable,
+                            &fl.edges,
+                            &fl.radius,
+                            "radius",
+                            pick,
+                            &vars,
+                        );
                     }
                     FeatureKind::Chamfer(ch) => {
                         let current = ch.kind.label();
@@ -2473,6 +2493,26 @@ impl AnvilApp {
                         if !ch.edges.is_empty() && ui.button("Clear selection").clicked() {
                             ch.edges.clear();
                             changed = true;
+                        }
+                        ui.separator();
+                        if matches!(ch.kind, ChamferKind::AngleDistance { .. }) {
+                            // An angle chamfer keeps one distance (docs/re/variable-size-blends.md).
+                            if ch.variable.take().is_some() {
+                                changed = true;
+                            }
+                            ui.weak("Variable size is not available for angle-and-distance chamfers.");
+                        } else {
+                            changed |= variable_size::editor(
+                                ui,
+                                vui,
+                                id,
+                                &mut ch.variable,
+                                &ch.edges,
+                                &ch.distance,
+                                "distance",
+                                pick,
+                                &vars,
+                            );
                         }
                     }
                     FeatureKind::Shell(sh) => {
@@ -3392,6 +3432,15 @@ impl AnvilApp {
             };
             let (a, b) = (self.camera.project(e.seg[0], rect), self.camera.project(e.seg[1], rect));
             painter.line_segment([a, b], Stroke::new(3.0_f32, color));
+        }
+        let variable = match self.doc.feature(id).map(|f| &f.kind) {
+            Some(FeatureKind::Fillet(f)) => f.variable.as_ref(),
+            Some(FeatureKind::Chamfer(c)) => c.variable.as_ref(),
+            _ => None,
+        };
+        if let Some(v) = variable {
+            let project = |p: Vec3| self.camera.project(p, rect);
+            variable_size::draw(painter, project, v, &pb.edges, self.variable_ui.hovered);
         }
     }
 
@@ -5910,6 +5959,7 @@ mod ui_tests {
             radius: Dim::Value(15.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         h.app.load_document(doc, None);
         h.step(vec![]);

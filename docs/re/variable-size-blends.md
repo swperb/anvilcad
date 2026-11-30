@@ -145,11 +145,38 @@ growing on a cube edge and the chamfer growing round the rim. The seventh, the r
 shrinking to a point, waits on zero sizes (above). The interpolation is tested in
 `crates/anvil-brep/src/size_law.rs`.
 
+## In the app
+
+The Fillet and Chamfer dialogs have a **Variable size** checkbox (`crates/anvil-app/src/app/variable_size.rs`).
+Turned on, it lists each selected edge's two vertices, filled with the feature's size, and
+three points along it at 25, 50 and 75 %, left blank. A blank point follows its neighbours:
+it is saved as `"size": null`, never as 0. **Points per edge** sets how many points each
+edge has, spread evenly (their sizes are cleared, as SOLIDWORKS's help says of its count).
+**Set all** gives every vertex and point the feature's size. **Smooth
+transition** picks the smooth law; it is off by default, so sizes change in straight steps.
+Each entry is checked as it is typed: a size must be more than 0 mm, and a point must lie
+strictly between 0 and 100 % at a place no other point on its edge has. A refused entry
+stays in its field with the reason under it, and the feature keeps its last good value.
+The graphics area marks each station on its edge, with its size beside it.
+
+A vertex is saved as its edge (its two faces) and the face meeting the edge at that end.
+A point is saved as a percentage of the edge's length from one of those ends. Both survive
+a rebuild as well as the face names do. Edges with no end vertices (a hole's rim) are
+refused with a message for now: a point on them could only be measured from the curve's
+seam, which moves when the model changes. If a rebuild can no longer find a station's edge
+or end face, the feature fails with that reason. It never falls back to one size.
+`crates/anvil-model/src/variable_size.rs` holds the model's side and its tests.
+
+Only the exact kernel builds variable blends. The angle-and-distance chamfer keeps one
+distance; the app has no two-distance chamfer, so a variable one is reachable only from
+the kernel. Where several selected edges meet at a corner, a variable round leaves the
+corner as the rounds meet. The ball's corner patch needs one radius.
+
 ## Not done yet
 
-- The feature in the part: saving stations with a fillet or chamfer, rebuilding them across
-  tangent runs, and the dialog's list of vertices and points along the edges with their
-  sizes. The kernel takes the law today; nothing in the app can reach it yet.
 - Zero sizes at a run's ends (above).
 - The asymmetric (two-distance) variable *fillet*: the kernel has no constant asymmetric
   fillet yet either.
+- Variable size on closed edges, which needs a vertex-free way to name where a point is.
+- A two-distance variable chamfer in the app, which waits on the two-distance chamfer
+  itself reaching the app.

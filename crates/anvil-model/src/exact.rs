@@ -223,7 +223,7 @@ fn surface_kind(face: &Face) -> SurfaceKind {
 }
 
 /// Edges of the exact bodies that separate the two named faces.
-fn find_edges(bodies: &[brep::Solid], e: &EdgeRef) -> Vec<(usize, brep::EdgeId)> {
+pub(crate) fn find_edges(bodies: &[brep::Solid], e: &EdgeRef) -> Vec<(usize, brep::EdgeId)> {
     let mut out = Vec::new();
     for (bi, solid) in bodies.iter().enumerate() {
         for ei in 0..solid.edges.len() {
@@ -271,6 +271,19 @@ pub fn blend(
     propagate: bool,
     feature: u32,
 ) -> Result<Vec<brep::Solid>, BlendRefusal> {
+    blend_sized(bodies, edges, treatment, None, propagate, feature)
+}
+
+/// [`blend`], with the size varying along the edges as `law` sets it, when it is given
+/// (a variable fillet or chamfer).
+pub fn blend_sized(
+    bodies: &[brep::Solid],
+    edges: &[EdgeRef],
+    treatment: kernel::Blend,
+    law: Option<&kernel::VariableLaw>,
+    propagate: bool,
+    feature: u32,
+) -> Result<Vec<brep::Solid>, BlendRefusal> {
     if edges.is_empty() {
         return Err("select at least one edge".into());
     }
@@ -286,8 +299,10 @@ pub fn blend(
     // Where every edge at a vertex is rounded, the ball closes the corner with a patch of
     // its sphere once the rounds are made. The corners are found on the bodies as they
     // are now, before blending renumbers them.
+    // (A variable round's corners are left as the rounds meet: the ball's patch needs one
+    // radius.)
     let corners = match treatment {
-        kernel::Blend::Fillet { radius, round: kernel::Round::Circular } => {
+        kernel::Blend::Fillet { radius, round: kernel::Round::Circular } if law.is_none() => {
             ball_corners(&bodies, edges, radius, propagate)?
         }
         _ => Vec::new(),
@@ -335,15 +350,21 @@ pub fn blend(
                 (*id, 8 * k as u32)
             })
             .collect();
-        let result =
-            brep::blend::blend_chain(&bodies[b], &tagged, kind, feature).map_err(|err| match err {
-                // Named after the selected edge it is, or that it runs on from.
-                brep::KernelError::BlendTooLarge { edge, size, limit, .. } => {
-                    let k = found.iter().find(|f| f.0 == b && f.1 == edge).map_or(k, |f| f.2);
-                    BlendRefusal::TooLarge { edge: edges[k], size, limit }
-                }
-                err => BlendRefusal::Other(err.to_string()),
-            })?;
+        let made = match law {
+            Some(law) => {
+                let sizes = crate::variable_size::run_law(&bodies, b, &run, law)?;
+                brep::blend::blend_chain_varying(&bodies[b], &tagged, kind, &sizes, feature)
+            }
+            None => brep::blend::blend_chain(&bodies[b], &tagged, kind, feature),
+        };
+        let result = made.map_err(|err| match err {
+            // Named after the selected edge it is, or that it runs on from.
+            brep::KernelError::BlendTooLarge { edge, size, limit, .. } => {
+                let k = found.iter().find(|f| f.0 == b && f.1 == edge).map_or(k, |f| f.2);
+                BlendRefusal::TooLarge { edge: edges[k], size, limit }
+            }
+            err => BlendRefusal::Other(err.to_string()),
+        })?;
         bodies.splice(b..=b, result);
     }
     for (corner, tags) in &corners {
@@ -506,6 +527,18 @@ impl ExactKernel for Brep {
         feature: u32,
     ) -> Result<Vec<brep::Solid>, BlendRefusal> {
         blend(bodies, edges, b, propagate, feature)
+    }
+
+    fn blend_variable(
+        &self,
+        bodies: &[brep::Solid],
+        edges: &[EdgeRef],
+        b: kernel::Blend,
+        law: &kernel::VariableLaw,
+        propagate: bool,
+        feature: u32,
+    ) -> Result<Vec<brep::Solid>, BlendRefusal> {
+        blend_sized(bodies, edges, b, Some(law), propagate, feature)
     }
 
     fn shell(

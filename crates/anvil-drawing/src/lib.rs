@@ -265,7 +265,10 @@ pub fn part_data(
                     expression: expression(&ef.depth),
                 });
             }
-            FeatureKind::Fillet(ff) if ff.profile == anvil_model::FilletProfile::Circular => {
+            // A variable fillet or chamfer has no one size to dimension.
+            FeatureKind::Fillet(ff)
+                if ff.profile == anvil_model::FilletProfile::Circular && ff.variable.is_none() =>
+            {
                 let Ok(radius) = ff.radius.eval(&state.variables) else { continue };
                 let faces = owned_faces(&bodies, f.id, |s| match s {
                     anvil_brep::Surface::Cylinder { radius: r, .. } => {
@@ -281,7 +284,7 @@ pub fn part_data(
                     axis: None,
                 });
             }
-            FeatureKind::Chamfer(cf) => {
+            FeatureKind::Chamfer(cf) if cf.variable.is_none() => {
                 let Ok(distance) = cf.distance.eval(&state.variables) else { continue };
                 let faces = owned_faces(&bodies, f.id, |s| matches!(s, anvil_brep::Surface::Plane { .. }));
                 chamfers.push(FeatureSize {

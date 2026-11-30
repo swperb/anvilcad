@@ -1228,6 +1228,7 @@ impl Host for AppHost<'_> {
                 distance: size,
                 kind: ChamferKind::EqualDistance,
                 tangent_propagation: false,
+                variable: None,
             })
         } else {
             FeatureKind::Fillet(FilletFeature {
@@ -1235,6 +1236,7 @@ impl Host for AppHost<'_> {
                 radius: size,
                 profile: FilletProfile::Circular,
                 tangent_propagation: false,
+                variable: None,
             })
         };
         let before = self.app.doc.clone();

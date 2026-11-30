@@ -930,6 +930,7 @@ impl Ctx<'_> {
                     radius: Dim::Value(radius),
                     profile,
                     tangent_propagation,
+                    variable: None,
                 })])
             }),
             "Chamfer" => with_selections(&data, &self.model, || {
@@ -951,6 +952,7 @@ impl Ctx<'_> {
                     distance: Dim::Value(d1),
                     kind: ChamferKind::EqualDistance,
                     tangent_propagation: data.bool("TangentPropagation", &[]).unwrap_or(false),
+                    variable: None,
                 })])
             }),
             "Shell" => with_selections(&data, &self.model, || {

@@ -64,6 +64,25 @@ pub enum Blend {
     ChamferAngle { distance: f64, angle: f64, flip: bool },
 }
 
+/// A variable fillet's or chamfer's size at one point of an edge: `fraction` of the edge's
+/// length from the end where face `from` meets it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SizeAt {
+    pub edge: EdgeRef,
+    pub from: FaceId,
+    pub fraction: f64,
+    pub size: f64,
+}
+
+/// How a variable fillet's or chamfer's size varies along its edges
+/// (`docs/re/variable-size-blends.md`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VariableLaw {
+    pub stations: Vec<SizeAt>,
+    /// Smooth rather than straight between the stations.
+    pub smooth: bool,
+}
+
 /// Why an exact kernel declined a fillet or chamfer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlendRefusal {
@@ -165,6 +184,18 @@ pub trait ExactKernel {
         bodies: &[Self::Body],
         edges: &[EdgeRef],
         blend: Blend,
+        propagate: bool,
+        feature: u32,
+    ) -> Result<Vec<Self::Body>, BlendRefusal>;
+
+    /// As [`Self::blend`], with the size varying along the edges as `law` sets it (the
+    /// blend's own size is replaced).
+    fn blend_variable(
+        &self,
+        bodies: &[Self::Body],
+        edges: &[EdgeRef],
+        blend: Blend,
+        law: &VariableLaw,
         propagate: bool,
         feature: u32,
     ) -> Result<Vec<Self::Body>, BlendRefusal>;

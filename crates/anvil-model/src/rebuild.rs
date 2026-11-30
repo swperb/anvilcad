@@ -560,6 +560,17 @@ impl Document {
                     FilletProfile::CurvatureContinuous => Round::CurvatureContinuous,
                 };
                 let fillet = kernel::Blend::Fillet { radius, round };
+                if let Some(var) = &f.variable {
+                    return self.build_variable(
+                        id,
+                        st,
+                        &f.edges,
+                        fillet,
+                        var,
+                        f.tangent_propagation,
+                        "variable fillets",
+                    );
+                }
                 let mut too_large = None;
                 if st.exact_step(id, |b| {
                     EXACT
@@ -603,6 +614,23 @@ impl Document {
                         flip: *flip,
                     },
                 };
+                if let Some(var) = &c.variable {
+                    if matches!(c.kind, ChamferKind::AngleDistance { .. }) {
+                        return Err(Cause::told(
+                            "an angle-and-distance chamfer cannot have a variable size",
+                            "Turn off Variable size, or choose Equal distance or Offset face.",
+                        ));
+                    }
+                    return self.build_variable(
+                        id,
+                        st,
+                        &c.edges,
+                        treatment,
+                        var,
+                        c.tangent_propagation,
+                        "variable chamfers",
+                    );
+                }
                 let mut too_large = None;
                 if st.exact_step(id, |b| {
                     EXACT
@@ -633,6 +661,55 @@ impl Document {
             FeatureKind::Hole(h) => self.rebuild_hole(id, &h, st)?,
         }
         Ok(())
+    }
+
+    /// Builds a variable fillet or chamfer (`what` names it in messages) on the exact
+    /// kernel, which is the only one that builds them: never at one size instead.
+    #[allow(clippy::too_many_arguments)]
+    fn build_variable(
+        &self,
+        id: u32,
+        st: &mut BuildState,
+        edges: &[anvil_kernel::EdgeRef],
+        blend: kernel::Blend,
+        var: &crate::variable_size::VariableSize,
+        propagate: bool,
+        what: &str,
+    ) -> Result<(), Cause> {
+        let mut stations = Vec::new();
+        for s in var.stations.iter() {
+            // A point left blank follows its neighbours: it is not sent at all.
+            let Some(d) = &s.size else { continue };
+            let size = value(d, &st.variables, "variable size")?;
+            if !(size.is_finite() && size > 0.0) {
+                return Err(Cause::told(
+                    format!("a size of {} mm on one of its vertices or points is not more than 0 mm", mm(size)),
+                    "Edit the feature and give every vertex a size more than 0 mm; a point may be left blank.",
+                ));
+            }
+            stations.push(kernel::SizeAt { edge: s.edge, from: s.from, fraction: s.percent / 100.0, size });
+        }
+        let law = kernel::VariableLaw { stations, smooth: var.smooth };
+        if let Some(lost) = st.exact.as_ref().and_then(|b| crate::variable_size::lost_station(b, &law)) {
+            return Err(Cause::told(
+                lost,
+                "Edit the feature: pick its edges again and set the sizes at their vertices and points.",
+            ));
+        }
+        let mut too_large = None;
+        if st.exact_step(id, |b| {
+            EXACT
+                .blend_variable(b, edges, blend, &law, propagate, id)
+                .map_err(|e| keep_too_large(e, &mut too_large))
+        }) {
+            return Ok(());
+        }
+        if let Some(cause) = too_large {
+            return Err(cause);
+        }
+        let largest = law.stations.iter().map(|s| s.size).fold(0.0, f64::max);
+        let name_of = |f: u32| self.feature(f).map(|f| f.name.clone()).unwrap_or_default();
+        Err(st.needs_exact(id, what, ("largest size", largest), "one size along the edges", name_of))
     }
 
     /// Cuts one hole at each free point of the hole's sketch. Each hole is its section

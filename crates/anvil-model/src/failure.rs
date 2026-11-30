@@ -625,6 +625,7 @@ mod tests {
             radius: Dim::Value(1.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         });
         for cause in every_cause() {
             let raw = format!("{cause:?}");
@@ -675,6 +676,7 @@ mod tests {
             radius: Dim::Value(2.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         let e = failed(&mut doc, id);
         assert_eq!(
@@ -812,6 +814,7 @@ mod tests {
                     radius: Dim::Value(blend),
                     profile: FilletProfile::Circular,
                     tangent_propagation: false,
+                    variable: None,
                 })
             } else {
                 FeatureKind::Chamfer(ChamferFeature {
@@ -819,6 +822,7 @@ mod tests {
                     distance: Dim::Value(blend),
                     kind: ChamferKind::EqualDistance,
                     tangent_propagation: false,
+                    variable: None,
                 })
             };
             let id = doc.add_feature(kind);
@@ -828,6 +832,7 @@ mod tests {
                 radius: Dim::Value(2.0),
                 profile: FilletProfile::Circular,
                 tangent_propagation: false,
+                variable: None,
             }));
             let e = failed(&mut doc, id);
             // The upright edge is 20 mm tall between a 40 mm and a 30 mm wide side, so a
@@ -867,6 +872,7 @@ mod tests {
             radius: Dim::Value(100.0),
             profile: FilletProfile::ConicRho { rho: Dim::Value(0.5) },
             tangent_propagation: false,
+            variable: None,
         }));
         let e = failed(&mut doc, id);
         assert_eq!(
@@ -900,6 +906,7 @@ mod tests {
                     radius: Dim::Value(100.0),
                     profile,
                     tangent_propagation: false,
+                    variable: None,
                 })
             })
             .chain(chamfers.into_iter().map(|kind| {
@@ -908,6 +915,7 @@ mod tests {
                     distance: Dim::Value(100.0),
                     kind,
                     tangent_propagation: false,
+                    variable: None,
                 })
             }));
         for mut kind in kinds {
@@ -953,6 +961,7 @@ mod tests {
                 distance: Dim::Value(100.0),
                 kind: kind.clone(),
                 tangent_propagation: false,
+                variable: None,
             }));
             let e = failed(&mut doc, id);
             assert_eq!(
@@ -987,6 +996,7 @@ mod tests {
             radius: Dim::Value(10.0),
             profile: FilletProfile::ConicRho { rho: Dim::Value(0.5) },
             tangent_propagation: false,
+            variable: None,
         }));
         let st = doc.rebuild();
         assert!(st.errors.is_empty(), "{:?}", st.errors);
@@ -1021,6 +1031,7 @@ mod tests {
             radius: Dim::Value(25.0),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         let e = failed(&mut doc, id);
         assert_eq!(
@@ -1133,6 +1144,7 @@ mod tests {
             radius: Dim::Expr("r_missing".into()),
             profile: FilletProfile::Circular,
             tangent_propagation: false,
+            variable: None,
         }));
         let e = failed(&mut doc, id);
         assert_eq!(e.feature, "Fillet1");
@@ -1256,6 +1268,7 @@ mod tests {
             radius: Dim::Value(2.5),
             profile,
             tangent_propagation: false,
+            variable: None,
         }));
         let e = failed(&mut doc, id);
         assert_eq!(
