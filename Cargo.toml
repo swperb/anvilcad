@@ -17,8 +17,6 @@ anvil-drawing = { path = "crates/anvil-drawing" }
 anvil-io = { path = "crates/anvil-io" }
 anvil-brep = { path = "crates/anvil-brep" }
 anvil-step = { path = "crates/anvil-step" }
-anvil-props = { path = "crates/anvil-props" }
-anvil-bulk = { path = "crates/anvil-bulk" }
 anvil-3dmouse = { path = "crates/anvil-3dmouse" }
 
 # Geometry code is numerically heavy, so keep dependencies optimized even in dev builds.
