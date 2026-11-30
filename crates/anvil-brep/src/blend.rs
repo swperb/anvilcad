@@ -275,6 +275,25 @@ pub fn blend_chain(solid: &Solid, edges: &[(EdgeId, u32)], blend: Blend, owner: 
     }
 }
 
+/// Blends a run of edges with a size that varies along it, as `law` sets it: a variable
+/// fillet or chamfer (`docs/re/variable-size-blends.md`). `blend` gives the kind of blend
+/// (its own size is replaced by the law's). The edges must run smoothly one into the next.
+pub fn blend_chain_varying(
+    solid: &Solid,
+    edges: &[(EdgeId, u32)],
+    blend: Blend,
+    law: &crate::size_law::SizeLaw,
+    owner: u32,
+) -> Result<Vec<Solid>> {
+    let ids: Vec<EdgeId> = edges.iter().map(|e| e.0).collect();
+    let tag_base = edges.first().map_or(0, |e| e.1);
+    let (mut tool, convex, contacts) =
+        crate::rolling::rolling_run_tool_varying(solid, &ids, blend, Some(law), tag_base)?;
+    tool.set_owner(owner);
+    let op = if convex { BoolOp::Subtract } else { BoolOp::Union };
+    boolean::boolean_with_contacts(solid, &tool, op, &contacts)
+}
+
 /// [`blend_chain`] with closed-form tools, united and applied.
 fn analytic_chain(solid: &Solid, edges: &[(EdgeId, u32)], blend: Blend, owner: u32) -> Result<Vec<Solid>> {
     let mut acc: Option<(Solid, bool)> = None;

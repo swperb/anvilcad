@@ -21,6 +21,7 @@
 use crate::blend::{Blend, Profile};
 use crate::geom::{Curve, Frame, Surface};
 use crate::patch::SplineSurface;
+use crate::size_law::{RunLaw, SizeLaw, Transition};
 use crate::spline::Spline;
 use crate::topo::{Coedge, Edge, EdgeId, Face, FaceTag, Loop, Solid};
 use crate::{KernelError, Result, boolean, check};
@@ -249,8 +250,14 @@ struct Roller<'a> {
     /// The run's edges in order of travel. The run's parameter `t` goes from 0 to the
     /// number of legs, leg `k` taking `k..k + 1`.
     legs: Vec<Leg<'a>>,
-    /// The fillet's radius, or the chamfer's distance.
+    /// The fillet's radius, or the chamfer's distance (the largest, for a variable one).
     radius: f64,
+    /// A two-distance chamfer's second distance (when the size does not vary).
+    other: f64,
+    /// How the size varies along the run, for a variable blend (see
+    /// `docs/re/variable-size-blends.md`), with each leg's length and where along the run
+    /// it starts.
+    law: Option<Varying>,
     /// A chamfer's straight bevel rather than a fillet's round.
     bevel: bool,
     /// A round's profile, when it is not the ball's circular arc.
@@ -259,8 +266,6 @@ struct Roller<'a> {
     kind: BevelKind,
     /// Whether the run is convex (the tool is cut away).
     convex: bool,
-    /// The centre's signed distance from both faces: inside at a convex edge.
-    target: f64,
     /// How far the sides are pushed off the faces.
     push: f64,
     /// The run closes on itself (round a hole's rim, a slot's outline): its parameter
@@ -269,9 +274,84 @@ struct Roller<'a> {
     size: f64,
 }
 
+/// A variable blend's sizes along its run, laid out by length.
+struct Varying {
+    law: RunLaw,
+    /// Each leg's length, and the length of the run before it.
+    lens: Vec<f64>,
+    offs: Vec<f64>,
+    /// Each leg's parameter speed is constant (a line or a circle), so length along it is
+    /// in proportion to the parameter.
+    uniform: Vec<bool>,
+    /// Past an open run's start and end: the size and second distance at the end, and
+    /// their rates of change with length going outwards.
+    ends: [(f64, f64, f64, f64); 2],
+}
+
+/// Gauss-Legendre nodes and weights on [0, 1] (eight points).
+const GAUSS: [(f64, f64); 8] = [
+    (0.019_855_071_751_231_856, 0.050_614_268_145_188_1),
+    (0.101_666_761_293_186_63, 0.111_190_517_226_687_24),
+    (0.237_233_795_041_835_5, 0.156_853_322_938_943_64),
+    (0.408_282_678_752_175, 0.181_341_891_689_181),
+    (0.591_717_321_247_825, 0.181_341_891_689_181),
+    (0.762_766_204_958_164_5, 0.156_853_322_938_943_64),
+    (0.898_333_238_706_813_4, 0.111_190_517_226_687_24),
+    (0.980_144_928_248_768_1, 0.050_614_268_145_188_1),
+];
+
+/// Pieces each leg's length is integrated over.
+const LENGTH_PIECES: usize = 16;
+
 impl Roller<'_> {
     fn span(&self) -> f64 {
         self.legs.len() as f64
+    }
+
+    /// The fraction of leg `k`'s parameter at which its length from its start is the
+    /// fraction `f` of its whole length.
+    fn leg_param(&self, k: usize, f: f64) -> f64 {
+        match &self.law {
+            Some(v) if !v.uniform[k] => self.legs[k].param_for(f * v.lens[k]),
+            _ => f,
+        }
+    }
+
+    /// Length along the run at `t`: negative before an open run's start, past its whole
+    /// length after its end.
+    fn length_at(&self, v: &Varying, t: f64) -> f64 {
+        let n = self.span();
+        let total = v.offs[self.legs.len() - 1] + v.lens[self.legs.len() - 1];
+        if !self.closed && t < 0.0 {
+            return t * self.on_leg(0, 0.0).1.length();
+        }
+        if !self.closed && t > n {
+            return total + (t - n) * self.on_leg(self.legs.len() - 1, 1.0).1.length();
+        }
+        let tt = if self.closed { t.rem_euclid(n) } else { t };
+        let (k, u) = self.leg_of(tt);
+        let along = if v.uniform[k] { u * v.lens[k] } else { self.legs[k].length_to(u) };
+        v.offs[k] + along
+    }
+
+    /// The size (the fillet's radius, or the chamfer's distance) and a two-distance
+    /// chamfer's second distance at `t`.
+    fn size_at(&self, t: f64) -> (f64, f64) {
+        let Some(v) = &self.law else { return (self.radius, self.other) };
+        let x = self.length_at(v, t);
+        let total = v.offs[self.legs.len() - 1] + v.lens[self.legs.len() - 1];
+        if !self.closed && (x < 0.0 || x > total) {
+            let (s, o, ds, dout) = if x < 0.0 { v.ends[0] } else { v.ends[1] };
+            let out = if x < 0.0 { -x } else { x - total };
+            return (s + ds * out, o + dout * out);
+        }
+        v.law.at(x)
+    }
+
+    /// The centre's signed distance from both faces at `t`: inside at a convex edge.
+    fn target(&self, t: f64) -> f64 {
+        let r = self.size_at(t).0;
+        if self.convex { -r } else { r }
     }
 
     /// The degree of the round (or bevel) across the section: the row of contact B.
@@ -282,23 +362,7 @@ impl Roller<'_> {
     /// The leg at `t` within the run, and the point and direction of travel (per unit of
     /// `t`) at the fraction `u` along it.
     fn on_leg(&self, k: usize, u: f64) -> (DVec3, DVec3) {
-        let leg = &self.legs[k];
-        let param = |u: f64| {
-            let t = leg.lo + (leg.hi - leg.lo) * u;
-            if leg.dir > 0.0 { t } else { leg.lo + leg.hi - t }
-        };
-        let h = 1e-6;
-        let at = |u: f64| leg.edge.curve.eval(param(u));
-        let p = at(u);
-        // Central differences, or second-order one-sided ones at the leg's ends.
-        let d = if u - h < 0.0 {
-            (at(u + h) * 4.0 - p * 3.0 - at(u + 2.0 * h)) / (2.0 * h)
-        } else if u + h > 1.0 {
-            (p * 3.0 - at(u - h) * 4.0 + at(u - 2.0 * h)) / (2.0 * h)
-        } else {
-            (at(u + h) - at(u - h)) / (2.0 * h)
-        };
-        (p, d)
+        self.legs[k].at(u)
     }
 
     /// Which leg holds `t`, and how far along it. An end of a leg belongs to the leg it
@@ -347,8 +411,14 @@ impl Roller<'_> {
     fn section(&self, t: f64, near: &Section) -> Option<Section> {
         match (self.bevel, self.kind) {
             (false, _) => self.round_section(t, near),
-            (true, BevelKind::Equal) => self.bevel_section(t, self.radius),
-            (true, BevelKind::Distances(other)) => self.bevel_section(t, other),
+            (true, BevelKind::Equal) => {
+                let c = self.size_at(t).0;
+                self.bevel_section(t, c, c)
+            }
+            (true, BevelKind::Distances(_)) => {
+                let (c, other) = self.size_at(t);
+                self.bevel_section(t, c, other)
+            }
             (true, BevelKind::Angle(angle)) => self.angle_section(t, angle),
             (true, BevelKind::Offset) => {
                 // The ball's contacts, joined straight.
@@ -392,7 +462,8 @@ impl Roller<'_> {
     /// chamfer's distance from the edge (as for an equal-distance bevel), and from it a
     /// straight line leaving that face at `angle` across the corner to side B's face.
     fn angle_section(&self, t: f64, angle: f64) -> Option<Section> {
-        let first = self.bevel_section(t, self.radius)?;
+        let c = self.size_at(t).0;
+        let first = self.bevel_section(t, c, c)?;
         let (e, a) = (first.edge, first.a);
         let leg = &self.legs[self.leg_at(t)];
         let (fa, fb) = (&self.solid.faces[leg.fa], &self.solid.faces[leg.fb]);
@@ -437,9 +508,10 @@ impl Roller<'_> {
         let mut x = glam::DVec2::new((guess - e).dot(u1), (guess - e).dot(u2));
         let tol = 1e-13 * self.size;
         let mut ok = false;
+        let target = self.target(t);
         for _ in 0..60 {
             let c = e + u1 * x.x + u2 * x.y;
-            let (ra, rb) = (outside(fa, c) - self.target, outside(fb, c) - self.target);
+            let (ra, rb) = (outside(fa, c) - target, outside(fb, c) - target);
             if ra.abs() < tol && rb.abs() < tol {
                 ok = true;
                 break;
@@ -458,7 +530,7 @@ impl Roller<'_> {
         let centre = e + u1 * x.x + u2 * x.y;
         let (a, _) = foot(fa, centre);
         let (b, _) = foot(fb, centre);
-        let r = self.radius;
+        let r = target.abs();
         let (da, db) = ((a - centre) / r, (b - centre) / r);
         let half = 0.5 * da.angle_between(db);
         if !(half > 1e-6 && half < 0.5 * std::f64::consts::PI - 1e-6) {
@@ -488,10 +560,9 @@ impl Roller<'_> {
 }
 
 impl Roller<'_> {
-    /// The bevel's section at `t`: from the point `radius` from the edge on side A's face
-    /// to the point `other` from it on side B's, each a chord in the plane square to the
-    /// run.
-    fn bevel_section(&self, t: f64, other: f64) -> Option<Section> {
+    /// The bevel's section at `t`: from the point `ca` from the edge on side A's face to
+    /// the point `cb` from it on side B's, each a chord in the plane square to the run.
+    fn bevel_section(&self, t: f64, ca: f64, cb: f64) -> Option<Section> {
         let (e, tangent) = self.point(t);
         let n = self.span();
         let tt = if self.closed { t.rem_euclid(n) } else { t.clamp(0.0, n) };
@@ -526,7 +597,6 @@ impl Roller<'_> {
             let w = tangent.cross(n).normalize_or_zero();
             if (w.dot(other) < 0.0) == self.convex { w } else { -w }
         };
-        let (ca, cb) = (self.radius, other);
         let a = on(fa, e + away(na, nb) * ca, ca)?;
         let b = on(fb, e + away(nb, na) * cb, cb)?;
         Some(self.bevel_between(e, a, b, leg))
@@ -545,6 +615,19 @@ pub fn rolling_tool(solid: &Solid, edge: EdgeId, blend: Blend, tag_base: u32) ->
 /// one ball rolls along the whole run, touching the faces of each edge in turn, so the
 /// round is one face from end to end.
 pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base: u32) -> Result<Tool> {
+    rolling_run_tool_varying(solid, edges, blend, None, tag_base)
+}
+
+/// Like [`rolling_run_tool`], with the size varying along the run as `law` sets it (a
+/// variable fillet or chamfer, `docs/re/variable-size-blends.md`). The law's sizes replace
+/// the blend's own; a station with no second distance takes a two-distance chamfer's own.
+pub fn rolling_run_tool_varying(
+    solid: &Solid,
+    edges: &[EdgeId],
+    blend: Blend,
+    law: Option<&SizeLaw>,
+    tag_base: u32,
+) -> Result<Tool> {
     let (radius, bevel, kind, along) = match blend {
         Blend::Fillet(r) => (r, false, BevelKind::Equal, None),
         Blend::Profiled { radius, profile } => {
@@ -575,10 +658,13 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
     }
     let size = solid.bounds().map_or(1.0, |(lo, hi)| (hi - lo).length().max(1.0));
     let (legs, closed) = run_in_order(solid, edges)?;
+    let other = if let BevelKind::Distances(o) = kind { o } else { radius };
     let mut roller = Roller {
         solid,
         legs,
         radius,
+        other,
+        law: None,
         bevel,
         profile: match blend {
             Blend::Profiled { profile, .. } => Some(profile),
@@ -586,11 +672,14 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
         },
         kind,
         convex: true,
-        target: 0.0,
         push: 0.5 * radius,
         closed,
         size,
     };
+    if let Some(law) = law {
+        lay_out(&mut roller, law)?;
+    }
+    let radius = roller.radius;
     // The faces at the first leg's middle, which way the run bends, and a first centre.
     let (pm, dm) = roller.on_leg(0, 0.5);
     let first_leg = roller.legs[0].id;
@@ -606,7 +695,6 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
         ));
     }
     let convex = bend < 0.0;
-    roller.target = if convex { -radius } else { radius };
     roller.convex = convex;
     // The same side of the run on every leg, and the same bend.
     assign_sides(solid, &mut roller.legs, convex)?;
@@ -633,11 +721,12 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
         (w(roller.legs[0].fa).unwrap_or(wa), w(roller.legs[0].fb).unwrap_or(wb))
     };
     let phi = wa.dot(wb).clamp(-1.0, 1.0).acos();
+    let (r_mid, other_mid) = roller.size_at(0.5);
     let first = Section {
         edge: pm,
-        centre: pm + (wa + wb).normalize() * (radius / (0.5 * phi).sin()),
-        a: pm + wa * radius,
-        b: pm + wb * if let BevelKind::Distances(other) = kind { other } else { radius },
+        centre: pm + (wa + wb).normalize() * (r_mid / (0.5 * phi).sin()),
+        a: pm + wa * r_mid,
+        b: pm + wb * if let BevelKind::Distances(_) = kind { other_mid } else { r_mid },
         corner: pm,
         weight: 1.0,
         a_off: pm,
@@ -663,12 +752,22 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
     };
     // A closed run starts half way along its first edge, so the tool's seam (where its
     // sections start and end) is clear of the part's edges at the joins.
-    let (s0, s1) = if closed { (0.5, n + 0.5) } else { (-extend(-1.0)?, n + extend(1.0)?) };
+    let (s0, s1) = if closed {
+        (0.5, n + 0.5)
+    } else {
+        (roller.room_past(0.0, -extend(-1.0)?, &first), n + roller.room_past(n, extend(1.0)?, &first))
+    };
 
     // Sections, refined until the cubic between them follows the exact ones. Every join
     // between legs is a section, where the run's speed may change.
     let mut ts: Vec<f64> = (0..=8).map(|k| s0 + (s1 - s0) * k as f64 / 8.0).collect();
     ts.extend((0..=roller.legs.len()).map(|k| k as f64).filter(|t| *t > s0 && *t < s1));
+    // A variable blend's stations, where the size's rate of change may jump, are sections
+    // too, with rates taken on each side apart.
+    let stations = roller.station_params();
+    ts.extend(
+        stations.iter().map(|t| if closed && *t < s0 { *t + n } else { *t }).filter(|t| *t > s0 && *t < s1),
+    );
     ts.sort_by(f64::total_cmp);
     ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     let mid = 0.5;
@@ -703,7 +802,13 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
     };
     let h = 1e-5;
     let rows_at = |t: f64, near: &Section| -> Option<Rates> { roller.section(t, near).map(|s| s.rows()) };
-    let is_join = |t: f64| (t - t.round()).abs() < 1e-9 && t > s0 && t < s1;
+    let at_station = |t: f64| {
+        stations.iter().any(|s| {
+            let d = if closed { (t - s).rem_euclid(n) } else { t - s };
+            d.abs() < 1e-9 || (closed && (d - n).abs() < 1e-9)
+        })
+    };
+    let is_join = |t: f64| ((t - t.round()).abs() < 1e-9 && t > s0 && t < s1) || at_station(t);
     // For a section within two steps of a join but not on it, which way lies away from
     // the join: +1 after it, -1 before it. (A closed run's start is a join too when the
     // run has more than one leg.)
@@ -711,7 +816,17 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
         let j = t.round();
         let joins = (j > s0 && j < s1) || (closed && roller.legs.len() > 1);
         let off = t - j;
-        (joins && off.abs() >= 1e-9 && off.abs() < 2.0 * h && roller.legs.len() > 1).then_some(off.signum())
+        if joins && off.abs() >= 1e-9 && off.abs() < 2.0 * h && roller.legs.len() > 1 {
+            return Some(off.signum());
+        }
+        // Beside a station of a variable blend.
+        stations.iter().find_map(|s| {
+            let mut off = t - s;
+            if closed {
+                off = (off + 0.5 * n).rem_euclid(n) - 0.5 * n;
+            }
+            (off.abs() >= 1e-9 && off.abs() < 2.0 * h).then_some(off.signum())
+        })
     };
     let sections = solve(&ts)?;
     // Rates of change of each row on either side of a section: central differences, but
@@ -811,7 +926,7 @@ pub fn rolling_run_tool(solid: &Solid, edges: &[EdgeId], blend: Blend, tag_base:
             let (pb, _) = hermite(2);
             let arc_mid = (pa + pc * 2.0 + pb) / (2.0 + 2.0 * wc);
             if !bevel && roller.profile.is_none() {
-                err = err.max(((arc_mid - exact.centre).length() - radius).abs());
+                err = err.max(((arc_mid - exact.centre).length() - roller.size_at(tm).0).abs());
             }
             if err > FIT {
                 let strikes = born[k].map_or(0, |(parent, strikes)| stalls(parent, err, dt, strikes));
@@ -928,7 +1043,185 @@ impl Roller<'_> {
     }
 }
 
+impl Roller<'_> {
+    /// How far past the open run's end at `end` (0 or its span) the tool can carry on, at
+    /// most `want` (in the run's parameter, signed outwards): where the run curves, its
+    /// straight continuation can leave a curved face, so that a ball of the blend's size
+    /// no longer fits between the faces (the rim of a half cylinder, whose continuation
+    /// runs out across the cylinder). The extension is halved until every section along it
+    /// solves, marching out from `first` (the first leg's middle), each section solved from
+    /// the one before. Past the end the tool only has to clear the part's face there, so a
+    /// shorter extension does as well.
+    fn room_past(&self, end: f64, want: f64, first: &Section) -> f64 {
+        if want == 0.0 {
+            return 0.0;
+        }
+        // As far apart as the first, coarse sections the tool is solved at (an eighth of the
+        // run), but no further than a quarter of a leg.
+        let spacing = (self.span() / 8.0).min(0.25);
+        let march = |to: f64| -> bool {
+            let from = 0.5;
+            let steps = (((to - from).abs() / spacing).ceil() as usize).max(1);
+            let mut guess = *first;
+            (1..=steps).all(|k| {
+                let t = from + (to - from) * k as f64 / steps as f64;
+                match self.section(t, &guess) {
+                    Some(s) => {
+                        guess = s;
+                        true
+                    }
+                    None => false,
+                }
+            })
+        };
+        let mut ext = want;
+        for _ in 0..6 {
+            if march(end + ext) {
+                return ext;
+            }
+            ext *= 0.5;
+        }
+        ext
+    }
+
+    /// Where along the run (as its parameter `t`) a variable blend's stations lie.
+    fn station_params(&self) -> Vec<f64> {
+        let Some(v) = &self.law else { return Vec::new() };
+        let mut out = Vec::new();
+        for &x in &v.law.knots {
+            // The leg holding length `x`, and the fraction along it.
+            let k = v.offs.iter().rposition(|o| *o <= x).unwrap_or(0);
+            let f = ((x - v.offs[k]) / v.lens[k]).clamp(0.0, 1.0);
+            out.push(k as f64 + self.leg_param(k, f));
+        }
+        out
+    }
+}
+
+/// Lays out a variable blend's `law` along the roller's run: each leg's length, the
+/// stations placed by length, and the size past an open run's ends. The roller's size
+/// becomes the largest the law reaches, which sets how far the tool's sides are pushed.
+fn lay_out(roller: &mut Roller, law: &SizeLaw) -> Result<()> {
+    let n = roller.legs.len();
+    let uniform: Vec<bool> = roller
+        .legs
+        .iter()
+        .map(|l| matches!(l.edge.curve, Curve::Line { .. } | Curve::Circle { .. }))
+        .collect();
+    let lens: Vec<f64> = roller.legs.iter().map(|l| l.length_to(1.0)).collect();
+    let mut offs = Vec::with_capacity(n);
+    let mut total = 0.0;
+    for l in &lens {
+        offs.push(total);
+        total += l;
+    }
+    let mut placed = Vec::with_capacity(law.stations.len());
+    for st in &law.stations {
+        let ok = |v: f64| v.is_finite() && v > 0.0;
+        if !(st.at.is_finite() && (0.0..=1.0).contains(&st.at)) {
+            return Err(KernelError::InvalidInput(
+                "a variable blend's point must lie on its edge, from 0 to 100 percent along it".into(),
+            ));
+        }
+        if !ok(st.size) || st.other.is_some_and(|o| !ok(o)) {
+            return Err(KernelError::InvalidInput(
+                "a variable fillet's or chamfer's sizes must be more than zero (bringing a \
+                 round to a point is not supported yet)"
+                    .into(),
+            ));
+        }
+        let Some(k) = roller.legs.iter().position(|l| l.id == st.edge) else {
+            return Err(KernelError::InvalidInput(
+                "a variable blend's point is on an edge that is not blended".into(),
+            ));
+        };
+        let leg = &roller.legs[k];
+        // Fraction from the edge's start vertex, turned to the direction of travel.
+        let forward = leg.dir == (leg.edge.t1 - leg.edge.t0).signum();
+        let f = if forward { st.at } else { 1.0 - st.at };
+        placed.push((offs[k] + f * lens[k], st.size, st.other.unwrap_or(roller.other)));
+    }
+    let run = RunLaw::new(placed, total, roller.closed, law.transition == Transition::Smooth)?;
+    let (largest, largest_other) = run.largest();
+    // Past each open end: the end's size, carried on at its rate of change outwards, but
+    // never falling below half the end's size within the tool's reach past the end.
+    let reach = 2.0 * largest;
+    let h = 1e-6 * total;
+    let end = |at: f64, out: f64| -> (f64, f64, f64, f64) {
+        let (s, o) = run.at(at);
+        let (s1, o1) = run.at(at - out * h);
+        let limit = |v: f64, dv: f64| dv.max(-0.5 * v / reach);
+        (s, o, limit(s, (s - s1) / h), limit(o, (o - o1) / h))
+    };
+    let ends = [end(0.0, -1.0), end(total, 1.0)];
+    roller.radius = largest;
+    roller.push = 0.5 * largest;
+    if matches!(roller.kind, BevelKind::Distances(_)) {
+        roller.push = 0.5 * largest.max(largest_other);
+    }
+    roller.law = Some(Varying { law: run, lens, offs, uniform, ends });
+    Ok(())
+}
+
 impl Leg<'_> {
+    /// The point and direction of travel (per unit of `u`) at the fraction `u` along the
+    /// leg.
+    fn at(&self, u: f64) -> (DVec3, DVec3) {
+        let leg = self;
+        let param = |u: f64| {
+            let t = leg.lo + (leg.hi - leg.lo) * u;
+            if leg.dir > 0.0 { t } else { leg.lo + leg.hi - t }
+        };
+        let h = 1e-6;
+        let at = |u: f64| leg.edge.curve.eval(param(u));
+        let p = at(u);
+        // Central differences, or second-order one-sided ones at the leg's ends.
+        let d = if u - h < 0.0 {
+            (at(u + h) * 4.0 - p * 3.0 - at(u + 2.0 * h)) / (2.0 * h)
+        } else if u + h > 1.0 {
+            (p * 3.0 - at(u - h) * 4.0 + at(u - 2.0 * h)) / (2.0 * h)
+        } else {
+            (at(u + h) - at(u - h)) / (2.0 * h)
+        };
+        (p, d)
+    }
+
+    /// The leg's length from its start (in the direction of travel) to the fraction `u` of
+    /// its parameter.
+    fn length_to(&self, u: f64) -> f64 {
+        let speed = |u: f64| self.at(u).1.length();
+        let piece = 1.0 / LENGTH_PIECES as f64;
+        let whole = ((u / piece).floor().max(0.0) as usize).min(LENGTH_PIECES);
+        let mut total = 0.0;
+        let mut integrate = |a: f64, b: f64| {
+            for (x, w) in GAUSS {
+                total += w * (b - a) * speed(a + (b - a) * x);
+            }
+        };
+        for j in 0..whole {
+            integrate(j as f64 * piece, (j + 1) as f64 * piece);
+        }
+        let start = whole as f64 * piece;
+        if u > start {
+            integrate(start, u);
+        }
+        total
+    }
+
+    /// The fraction of the leg's parameter at which its length from its start is `want`.
+    fn param_for(&self, want: f64) -> f64 {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if self.length_to(mid) < want {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
     /// +1 where the run goes the way the edge does (from its start vertex to its end),
     /// which is the direction [`crate::blend::edge_sides`] takes. An edge's parameter can
     /// fall from start to end (an arc swept clockwise), so this is not `dir`.
@@ -1179,7 +1472,7 @@ fn build(
                 let (t0, t1) = if j0 == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
                 (Curve::Spline(Arc::new(c)), t0, t1)
             } else if is_arc && !roller.bevel {
-                let r = roller.radius;
+                let r = (s.a - s.centre).length();
                 let x = (s.a - s.centre) / r;
                 let y = ((s.b - s.centre) - x * (s.b - s.centre).dot(x)).normalize();
                 let theta = (s.a - s.centre).angle_between(s.b - s.centre);
@@ -1283,3 +1576,6 @@ fn build(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod variable_tests;
