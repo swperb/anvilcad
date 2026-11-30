@@ -32,6 +32,7 @@ pub mod rolling;
 pub mod scale;
 pub mod seam;
 pub mod shell;
+pub mod size_law;
 pub mod spline;
 pub mod ssi;
 pub mod sweep;
