@@ -237,7 +237,7 @@ fn progress_runs_from_loading_to_done_across_the_views() {
     let p = Progress::new();
     assert_eq!(p.fraction(), None, "nothing projected yet");
     let d = Drawing::standard("p.anvprt".into(), Sheet::default());
-    project_views(&d, &[block()], HatchPattern::General, &p).expect("views");
+    project_views(&d, &[block()], &[HatchPattern::General], &p).expect("views");
     assert_eq!(p.fraction(), Some(1.0));
     // Half way through the second of four views is three eighths done.
     p.set_stages(4);
@@ -264,7 +264,7 @@ fn pdf_holds_vector_paths_and_no_image() {
         v.display = DisplayStyle::HiddenDashed;
     }
     let geometry =
-        project_views(&d, &[tube()], HatchPattern::General, &Progress::new()).expect("views").geometry;
+        project_views(&d, &[tube()], &[HatchPattern::General], &Progress::new()).expect("views").geometry;
     let pic = layout(&d, &geometry);
     let bytes = pdf::write_pdf(&pic, "tube");
     let text = String::from_utf8(bytes).expect("the file is plain text");
@@ -292,8 +292,9 @@ fn pdf_holds_vector_paths_and_no_image() {
 fn views_follow_the_part_when_it_changes() {
     let d = Drawing::standard("p.anvprt".into(), Sheet::default());
     let small =
-        project_views(&d, &[block()], HatchPattern::General, &Progress::new()).expect("views").geometry;
-    let big = project_views(&d, &[tube()], HatchPattern::General, &Progress::new()).expect("views").geometry;
+        project_views(&d, &[block()], &[HatchPattern::General], &Progress::new()).expect("views").geometry;
+    let big =
+        project_views(&d, &[tube()], &[HatchPattern::General], &Progress::new()).expect("views").geometry;
     let front = d.views[0].id;
     let width = |g: &HashMap<u32, ViewGeometry>| g[&front].bounds().map(|(lo, hi)| hi.x - lo.x);
     assert_eq!(width(&small).map(|w| (w * 1e6).round()), Some(40e6));
@@ -348,7 +349,8 @@ fn plate(width: f64) -> (anvil_model::Document, u32) {
 
 fn drawn(doc: &anvil_model::Document, d: &Drawing) -> (PartData, HashMap<u32, ViewGeometry>) {
     let part = part_data(doc, d.configuration.as_deref(), "plate").expect("part");
-    let g = project_views(d, &part.bodies, HatchPattern::General, &Progress::new()).expect("views").geometry;
+    let g =
+        project_views(d, &part.bodies, &[HatchPattern::General], &Progress::new()).expect("views").geometry;
     (part, g)
 }
 
@@ -595,7 +597,7 @@ fn hatch_area(g: &ViewGeometry) -> f64 {
 }
 
 fn section_of(solid: &Solid, def: &SectionDef) -> ViewGeometry {
-    section::project_section(def, std::slice::from_ref(solid), HatchPattern::Steel, &Progress::new())
+    section::project_section(def, std::slice::from_ref(solid), &[HatchPattern::Steel], &Progress::new())
         .expect("not cancelled")
         .expect("cut")
 }
@@ -733,7 +735,7 @@ fn section_and_detail_views_project_lay_out_and_export() {
         radius: 6.0,
         scale: detail::default_scale(d.sheet.scale),
     });
-    let p = project_views(&d, &[part], HatchPattern::Steel, &Progress::new()).expect("views");
+    let p = project_views(&d, &[part], &[HatchPattern::Steel], &Progress::new()).expect("views");
     assert!(p.failed.is_empty(), "{:?}", p.failed);
     assert_eq!(p.geometry.len(), 6);
     // The detail is the section's lines inside the circle (centre (20, 0) on the top view).
@@ -830,7 +832,7 @@ fn hole_callouts_come_from_the_hole_feature() {
         d.add_callout(c);
     }
     assert!(callout::hole_callouts(&d, &part).is_empty(), "called out once");
-    let g = project_views(&d, &part.bodies, part.hatch, &Progress::new()).expect("views").geometry;
+    let g = project_views(&d, &part.bodies, &[part.hatch], &Progress::new()).expect("views").geometry;
     let pic = layout::layout_full(&d, &g, Some(&part), "block");
     assert_eq!(pic.callouts.len(), 1);
     let texts: Vec<&str> = pic.callouts[0].text.iter().map(|n| n.text.as_str()).collect();
@@ -1157,4 +1159,321 @@ fn typed_values_take_numbers_and_arithmetic() {
         "\"abc\" is not a number; to drive this dimension by a variable, set it in the part"
     );
     assert_eq!(parse_value("1+").expect_err("bad").0, "\"1+\" is not a number");
+}
+
+/// A `w` x `h` box on the Front plane from the origin, extruded `d` towards the viewer, with
+/// its part number and description.
+fn box_part(w: f64, h: f64, d: f64, part_no: &str, description: &str) -> anvil_model::Document {
+    use anvil_kernel::v2;
+    use anvil_model::{
+        BodyOp, CustomProperty, Dim, EndCondition, ExtrudeFeature, PlaneRef, PropertyKind, SketchFeature,
+    };
+    use anvil_sketch::{Constraint, Geom, ORIGIN};
+    let mut doc = anvil_model::Document::new();
+    let mut sf = SketchFeature::new(PlaneRef::Front);
+    let s = &mut sf.sketch;
+    let l = s.add_rectangle(v2(0.0, 0.0), v2(w, h));
+    let Some(Geom::Line { a, .. }) = s.entities.get(l[0]).map(|e| e.geom.clone()) else { unreachable!() };
+    s.add_constraint(Constraint::Coincident { p: a, q: ORIGIN });
+    s.add_constraint(Constraint::Length { line: l[0], value: w });
+    s.add_constraint(Constraint::Length { line: l[1], value: h });
+    let sk = doc.add_feature(FeatureKind::Sketch(sf));
+    doc.add_feature(FeatureKind::Extrude(ExtrudeFeature {
+        sketch: sk,
+        end: EndCondition::Blind,
+        depth: Dim::Value(d),
+        reverse: false,
+        op: BodyOp::Boss,
+        ..Default::default()
+    }));
+    let prop = |name: &str, value: &str| CustomProperty {
+        name: name.into(),
+        kind: PropertyKind::Text,
+        value: value.into(),
+    };
+    doc.custom_properties = vec![prop("PartNo", part_no), prop("Description", description)];
+    doc
+}
+
+/// A base plate 60 x 20 x 10 with two 10 x 30 x 10 pins standing on it at x = 10 and
+/// x = 40, saved in a folder of its own: the assembly file and its components' ids.
+fn pinned_plate(tag: &str) -> (std::path::PathBuf, anvil_model::assembly::Assembly, [u32; 3]) {
+    use anvil_kernel::Frame as KFrame;
+    let dir = std::env::temp_dir().join(format!("anvil-drawing-asm-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    box_part(60.0, 20.0, 10.0, "BASE-1", "Base plate").save(&dir.join("base.anvprt")).expect("base");
+    box_part(10.0, 30.0, 10.0, "PIN-2", "Locating pin").save(&dir.join("pin.anvprt")).expect("pin");
+    let mut asm = anvil_model::assembly::Assembly::new();
+    let at = |x: f64| KFrame { origin: anvil_kernel::v3(x, 20.0, 0.0), ..KFrame::WORLD };
+    let base = asm.add_component("base.anvprt", None, KFrame::WORLD);
+    let a = asm.add_component("pin.anvprt", None, at(10.0));
+    let b = asm.add_component("pin.anvprt", None, at(40.0));
+    let file = dir.join("fixture.anvasm");
+    asm.save(&file).expect("assembly");
+    (file, asm, [base, a, b])
+}
+
+fn assembly_drawing(file: &Path) -> (Drawing, PartData, HashMap<u32, ViewGeometry>) {
+    let mut d = Drawing::standard(String::new(), Sheet::default());
+    d.set_model(file, None);
+    d.bom = Some(BomTable::default());
+    let part = load_model(file, None).expect("assembly");
+    let g =
+        project_views(&d, &part.bodies, &part.hatch_patterns(), &Progress::new()).expect("views").geometry;
+    (d, part, g)
+}
+
+#[test]
+fn an_assembly_projects_every_component_where_it_is_placed() {
+    let (file, _, [base, a, b]) = pinned_plate("outline");
+    let (d, part, g) = assembly_drawing(&file);
+    assert!(d.is_assembly() && part.is_assembly());
+    assert_eq!(part.components, vec![vec![base], vec![a], vec![b]]);
+    let front = &g[&d.views[0].id];
+    assert_exact(front);
+    // The base's outline, then each pin's three free sides; the pins' bottoms lie on the
+    // base's top edge and are drawn once.
+    assert_eq!(
+        lines(front, LineKind::Visible),
+        sorted(vec![
+            k((0.0, 0.0), (60.0, 0.0)),
+            k((0.0, 0.0), (0.0, 20.0)),
+            k((60.0, 0.0), (60.0, 20.0)),
+            k((0.0, 20.0), (60.0, 20.0)),
+            k((10.0, 20.0), (10.0, 50.0)),
+            k((20.0, 20.0), (20.0, 50.0)),
+            k((10.0, 50.0), (20.0, 50.0)),
+            k((40.0, 20.0), (40.0, 50.0)),
+            k((50.0, 20.0), (50.0, 50.0)),
+            k((40.0, 50.0), (50.0, 50.0)),
+        ])
+    );
+    // Each line knows its component.
+    for l in front.lines.iter().filter(|l| l.kind == LineKind::Visible) {
+        let (lo, hi) = l.path.bounds();
+        let want = if hi.y <= 20.0 + EPS {
+            0
+        } else if lo.x < 30.0 {
+            1
+        } else {
+            2
+        };
+        assert_eq!(l.body, want, "{l:?}");
+    }
+    // The files the views come from: the assembly and both part files.
+    let names: Vec<String> =
+        part.files.iter().map(|(f, _)| f.file_name().expect("name").to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["fixture.anvasm", "base.anvprt", "pin.anvprt"]);
+    assert!(!part.files_changed());
+    let _ = std::fs::remove_dir_all(file.parent().expect("dir"));
+}
+
+#[test]
+fn the_bom_table_lists_the_assembly_bill_of_materials_above_the_title_block() {
+    let (file, _, [base, a, b]) = pinned_plate("table");
+    let (d, part, g) = assembly_drawing(&file);
+    let rows = bom::rows(&d, &part).expect("rows");
+    type Row = (String, String, String, usize, Vec<Vec<u32>>);
+    let summary: Vec<Row> = rows
+        .iter()
+        .map(|r| {
+            (r.number.clone(), r.part_number.clone(), r.description.clone(), r.quantity, r.instances.clone())
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("1".into(), "BASE-1".into(), "Base plate".into(), 1, vec![vec![base]]),
+            ("2".into(), "PIN-2".into(), "Locating pin".into(), 2, vec![vec![a], vec![b]]),
+        ]
+    );
+    let pic = layout::layout_full(&d, &g, Some(&part), "fixture");
+    let texts: Vec<&str> = pic.table.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "ITEM NO.",
+            "PART NUMBER",
+            "DESCRIPTION",
+            "QTY.",
+            "1",
+            "BASE-1",
+            "Base plate",
+            "1",
+            "2",
+            "PIN-2",
+            "Locating pin",
+            "2"
+        ]
+    );
+    // A3 is 420 wide with a 10 mm frame; the standard title block is 48 mm high, so the
+    // table's outline runs from x 230 to 410 and y 58 up to 58 + 8 + 2 x 7 = 80.
+    let border: Vec<&Path2> =
+        pic.strokes.iter().filter(|s| s.pen == layout::Pen::TableBorder).map(|s| &s.path).collect();
+    let rect = Path2::Poly(vec![
+        DVec2::new(230.0, 58.0),
+        DVec2::new(410.0, 58.0),
+        DVec2::new(410.0, 80.0),
+        DVec2::new(230.0, 80.0),
+        DVec2::new(230.0, 58.0),
+    ]);
+    assert_eq!(border, [&rect]);
+    // Column edges at 230 + 18, + 52, + 94; row lines under the header and between rows.
+    let mut grid: Vec<[i64; 4]> = pic
+        .strokes
+        .iter()
+        .filter(|s| s.pen == layout::Pen::TableGrid)
+        .map(|s| match s.path {
+            Path2::Line { a, b } => key(a, b),
+            _ => panic!("a line"),
+        })
+        .collect();
+    grid.sort();
+    assert_eq!(
+        grid,
+        sorted(vec![
+            k((248.0, 58.0), (248.0, 80.0)),
+            k((300.0, 58.0), (300.0, 80.0)),
+            k((394.0, 58.0), (394.0, 80.0)),
+            k((230.0, 72.0), (410.0, 72.0)),
+            k((230.0, 65.0), (410.0, 65.0)),
+        ])
+    );
+    // Every view sits above the table.
+    assert!(pic.views.iter().all(|v| v.lo.y >= 80.0), "{:?}", pic.views);
+    // Without the table the views may come down to the title block.
+    let mut plain = d.clone();
+    plain.bom = None;
+    let p2 = layout::layout_full(&plain, &g, Some(&part), "fixture");
+    assert!(p2.table.is_empty());
+    assert!(!p2.strokes.iter().any(|s| matches!(s.pen, layout::Pen::TableBorder | layout::Pen::TableGrid)));
+    let _ = std::fs::remove_dir_all(file.parent().expect("dir"));
+}
+
+#[test]
+fn auto_balloons_number_the_rows_and_sit_outside_the_view() {
+    let (file, _, [base, a, _]) = pinned_plate("balloons");
+    let (mut d, part, g) = assembly_drawing(&file);
+    let front = d.views[0].id;
+    let new = bom::auto_balloons(&d, &part, &g, None);
+    assert_eq!(
+        new,
+        vec![
+            Balloon { id: 0, view: front, component: vec![base], at: None },
+            Balloon { id: 0, view: front, component: vec![a], at: None },
+        ]
+    );
+    let ids: Vec<u32> = new.into_iter().map(|b| d.add_balloon(b)).collect();
+    assert!(bom::auto_balloons(&d, &part, &g, None).is_empty(), "every row has its balloon");
+    // The base's longest lines are its top and bottom edges, 60 long: the top one, whose
+    // middle (30, 20) is nearest the box's bottom side. The pin's are its sides, 30 long:
+    // the left one, whose middle (10, 35) is nearest the left side.
+    assert_eq!(bom::attachment(&g[&front], &part, &[base]), Some(DVec2::new(30.0, 20.0)));
+    assert_eq!(bom::attachment(&g[&front], &part, &[a]), Some(DVec2::new(10.0, 35.0)));
+    let pic = layout::layout_full(&d, &g, Some(&part), "fixture");
+    assert!(pic.balloons_missing.is_empty());
+    let pv = pic.views.iter().find(|v| v.id == front).copied().expect("front");
+    let r = bom::balloon_radius("1");
+    assert!((r - (0.5 * 2.0 * 0.556 / 0.718 * 5.0 + 1.5)).abs() < 1e-12, "{r}");
+    let by_id = |id: u32| pic.balloons.iter().find(|b| b.id == id).expect("balloon");
+    let (b1, b2) = (by_id(ids[0]), by_id(ids[1]));
+    assert_eq!((b1.text.text.as_str(), b2.text.text.as_str()), ("1", "2"));
+    let at = |p: DVec2| pv.origin + p * pv.scale;
+    assert!(b1.centre.distance(DVec2::new(at(DVec2::new(30.0, 20.0)).x, pv.lo.y - 3.0 - r)) < 1e-9);
+    assert!(b2.centre.distance(DVec2::new(pv.lo.x - 3.0 - r, at(DVec2::new(10.0, 35.0)).y)) < 1e-9);
+    // The leader runs from the circle to the attachment point, which has a dot.
+    let Some(Path2::Line { a: from, b: to }) = &b1.leader else { panic!("a leader") };
+    assert!((from.distance(b1.centre) - r).abs() < 1e-9 && to.distance(at(DVec2::new(30.0, 20.0))) < 1e-9);
+    assert_eq!(b1.dot.len(), 8);
+    // Dragged, a balloon keeps its place on the view's plane.
+    let centre = b2.centre;
+    let delta = DVec2::new(-4.0, 6.0);
+    if let Some(bl) = d.balloon_mut(ids[1]) {
+        bom::move_balloon(bl, centre, pv.origin, pv.scale, delta);
+    }
+    let moved = layout::layout_full(&d, &g, Some(&part), "fixture");
+    let c2 = moved.balloons.iter().find(|b| b.id == ids[1]).expect("balloon").centre;
+    assert!(c2.distance(centre + delta) < 1e-9);
+    // Balloons and the table go to DXF on layers of their own, and to the PDF.
+    let dxf = dxf::read_dxf(&dxf::write_dxf(&pic.for_output())).expect("dxf");
+    let circles = dxf.entities.iter().filter(|e| e.kind == "CIRCLE" && e.layer() == "BALLOONS").count();
+    let numbers: Vec<&str> = dxf
+        .entities
+        .iter()
+        .filter(|e| e.kind == "TEXT" && e.layer() == "BALLOONS")
+        .filter_map(|e| e.get(1))
+        .collect();
+    assert_eq!((circles, numbers), (2, vec!["1", "2"]));
+    assert!(dxf.entities.iter().any(|e| e.kind == "TEXT" && e.layer() == "BOM" && e.get(1) == Some("PIN-2")));
+    let pdf = String::from_utf8_lossy(&pdf::write_pdf(&pic.for_output(), "fixture")).into_owned();
+    assert!(pdf.contains("(PIN-2) Tj") && pdf.contains("(Locating pin) Tj"));
+    let _ = std::fs::remove_dir_all(file.parent().expect("dir"));
+}
+
+#[test]
+fn balloons_follow_components_added_and_removed() {
+    use anvil_kernel::Frame as KFrame;
+    let (file, mut asm, [_, a, b]) = pinned_plate("changes");
+    let (mut d, part, g) = assembly_drawing(&file);
+    for x in bom::auto_balloons(&d, &part, &g, None) {
+        d.add_balloon(x);
+    }
+    let pin_balloon = d.balloons.iter().find(|x| x.component == [a]).map(|x| x.id).expect("pin balloon");
+    // The ballooned pin goes: its balloon dangles, and Auto Balloons labels the other one.
+    asm.delete_component(a);
+    let block = box_part(8.0, 8.0, 8.0, "BLK-3", "Stop block");
+    block.save(&file.with_file_name("block.anvprt")).expect("block");
+    let c = asm.add_component(
+        "block.anvprt",
+        None,
+        KFrame { origin: anvil_kernel::v3(26.0, 20.0, 0.0), ..KFrame::WORLD },
+    );
+    asm.save(&file).expect("assembly");
+    assert!(part.files_changed(), "saving the assembly is seen");
+    let (_, part, g) = assembly_drawing(&file);
+    let quantities: Vec<(String, usize)> =
+        bom::rows(&d, &part).expect("rows").iter().map(|r| (r.part_number.clone(), r.quantity)).collect();
+    assert_eq!(quantities, [("BASE-1".to_string(), 1), ("PIN-2".into(), 1), ("BLK-3".into(), 1)]);
+    let pic = layout::layout_full(&d, &g, Some(&part), "fixture");
+    assert_eq!(pic.balloons_missing, [pin_balloon]);
+    assert!(!pic.for_output().balloons.iter().any(|x| x.id == pin_balloon));
+    let more = bom::auto_balloons(&d, &part, &g, None);
+    assert_eq!(more.iter().map(|x| x.component.clone()).collect::<Vec<_>>(), [vec![b], vec![c]]);
+    for x in more {
+        d.add_balloon(x);
+    }
+    let pic = layout::layout_full(&d, &g, Some(&part), "fixture");
+    let mut numbers: Vec<(Vec<u32>, String)> = pic
+        .balloons
+        .iter()
+        .map(|p| {
+            (d.balloons.iter().find(|x| x.id == p.id).expect("b").component.clone(), p.text.text.clone())
+        })
+        .collect();
+    numbers.sort();
+    assert_eq!(numbers.iter().map(|n| n.1.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+    // Parts only and top-level agree here; a subassembly would differ.
+    d.bom = Some(BomTable { view: anvil_model::assembly::BomView::PartsOnly });
+    assert_eq!(layout::layout_full(&d, &g, Some(&part), "fixture").balloons.len(), 3);
+    // Balloons and the table setting survive a save and reopen.
+    let text = d.to_json().expect("json");
+    assert_eq!(Drawing::from_json(&text).expect("read"), d);
+    let _ = std::fs::remove_dir_all(file.parent().expect("dir"));
+}
+
+#[test]
+fn an_assembly_section_hatches_each_component_with_its_own_angle() {
+    let (file, _, _) = pinned_plate("section");
+    let (mut d, part, _) = assembly_drawing(&file);
+    let front = d.views[0].id;
+    // A horizontal line through both pins, 15 above the base.
+    let def = SectionDef::new(front, &Orientation::Front.axes(), true, &[DVec2::new(0.0, 35.0)]);
+    d.add_section(def);
+    let g = project_views(&d, &part.bodies, &part.hatch_patterns(), &Progress::new()).expect("views");
+    let sec = d.views.last().expect("section").id;
+    let mut bodies: Vec<usize> = g.geometry[&sec].hatch.iter().map(|h| h.body).collect();
+    bodies.sort_unstable();
+    assert_eq!(bodies, [1, 2], "each pin is cut once and keeps its own body");
+    let _ = std::fs::remove_dir_all(file.parent().expect("dir"));
 }

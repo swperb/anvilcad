@@ -380,6 +380,15 @@ impl Parts {
         out
     }
 
+    /// Every file read from disk, made absolute, with how it looked just before it was
+    /// read, sorted by path: what a view of the assembly is made from, to watch for saves.
+    pub fn stamps(&self) -> Vec<(PathBuf, FileStamp)> {
+        let mut out: Vec<(PathBuf, FileStamp)> =
+            self.stamps.iter().map(|(path, stamp)| (self.resolve(path), *stamp)).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// The configurations the part file at `path` is loaded in (`None` for its active
     /// one), sorted.
     pub fn configurations_of(&self, path: &str) -> Vec<Option<String>> {

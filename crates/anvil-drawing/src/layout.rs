@@ -5,6 +5,7 @@
 //! Sheet coordinates are millimetres from the paper's lower-left corner, y up.
 
 use crate::PartData;
+use crate::bom::{self, BalloonPicture};
 use crate::callout::{self, CalloutPicture};
 use crate::dims::{self, DimPicture, Pickables, ViewContext};
 use crate::document::{DisplayStyle, Drawing, TangentEdges, View, ViewRole};
@@ -36,14 +37,27 @@ pub enum Pen {
     Chain,
     /// The thick ends and corners of a cutting line.
     CutEnds,
+    /// A BOM table's outline: thick, continuous.
+    TableBorder,
+    /// A BOM table's inner lines: thin, continuous.
+    TableGrid,
+    /// Balloons and their leaders: thin, continuous.
+    Balloon,
 }
 
 impl Pen {
     /// Line width in millimetres.
     pub fn width(self) -> f64 {
         match self {
-            Pen::Visible | Pen::Frame | Pen::CutEnds => 0.5,
-            Pen::Thin | Pen::Hidden | Pen::Title | Pen::Dim | Pen::Hatch | Pen::Chain => 0.25,
+            Pen::Visible | Pen::Frame | Pen::CutEnds | Pen::TableBorder => 0.5,
+            Pen::Thin
+            | Pen::Hidden
+            | Pen::Title
+            | Pen::Dim
+            | Pen::Hatch
+            | Pen::Chain
+            | Pen::TableGrid
+            | Pen::Balloon => 0.25,
         }
     }
 
@@ -133,6 +147,11 @@ pub struct SheetPicture {
     /// Hole callouts whose Hole feature is gone, suppressed or no longer square to the
     /// view, by id.
     pub callouts_missing: Vec<u32>,
+    /// The BOM table's text (its lines are in `strokes`).
+    pub table: Vec<Note>,
+    pub balloons: Vec<BalloonPicture>,
+    /// Balloons that do not attach to a component, by id.
+    pub balloons_missing: Vec<u32>,
 }
 
 impl SheetPicture {
@@ -208,12 +227,12 @@ pub fn title_height(fields: usize) -> f64 {
     }
 }
 
-/// The area inside the frame where views go, above the title block: (lower-left,
-/// upper-right).
-fn view_area(size: SheetSize, block: &TitleBlock) -> (DVec2, DVec2) {
+/// The area inside the frame where views go, above the title block and a BOM table
+/// `table` millimetres high: (lower-left, upper-right).
+fn view_area(size: SheetSize, block: &TitleBlock, table: f64) -> (DVec2, DVec2) {
     let (w, h) = size.size_mm();
     let pad = 4.0;
-    let bottom = (title_height(block.fields.len()) + pad).max(8.0);
+    let bottom = (title_height(block.fields.len()) + table + pad).max(8.0);
     (
         DVec2::new(FRAME_MARGIN + pad, FRAME_MARGIN + bottom),
         DVec2::new(w - FRAME_MARGIN - pad, h - FRAME_MARGIN - pad),
@@ -342,20 +361,31 @@ pub fn box_extent(lo: DVec3, hi: DVec3, o: Orientation) -> (DVec2, DVec2) {
     (a, b)
 }
 
-/// The largest standard scale at which views of the given extents fit on the sheet.
-pub fn fit_scale(drawing: &Drawing, extent: impl Fn(&View) -> Option<(DVec2, DVec2)>) -> Scale {
+/// The largest standard scale at which views of the given extents fit on the sheet, above
+/// the BOM table `part` gives an assembly drawing.
+pub fn fit_scale(
+    drawing: &Drawing,
+    part: Option<&PartData>,
+    extent: impl Fn(&View) -> Option<(DVec2, DVec2)>,
+) -> Scale {
     for scale in crate::sheet::STANDARD_SCALES {
-        if fits(drawing, scale, &extent) {
+        if fits(drawing, part, scale, &extent) {
             return scale;
         }
     }
     Scale { sheet: 1, model: 1000 }
 }
 
-/// True when every view, with the derived views' labels, fits the sheet at `scale`.
-pub fn fits(drawing: &Drawing, scale: Scale, extent: &impl Fn(&View) -> Option<(DVec2, DVec2)>) -> bool {
+/// True when every view, with the derived views' labels, fits the sheet at `scale`, above
+/// the BOM table `part` gives an assembly drawing.
+pub fn fits(
+    drawing: &Drawing,
+    part: Option<&PartData>,
+    scale: Scale,
+    extent: &impl Fn(&View) -> Option<(DVec2, DVec2)>,
+) -> bool {
     let sheet = drawing.sheet;
-    let (alo, ahi) = view_area(sheet.size, &drawing.title_block);
+    let (alo, ahi) = view_area(sheet.size, &drawing.title_block, bom::table_room(drawing, part));
     let room = ahi - alo;
     let gap = view_gap(sheet.size);
     let (standard, derived) = split_views(drawing, scale, |v| extent(v));
@@ -448,12 +478,18 @@ pub fn layout_with(
     ];
     pic.strokes.push(Stroke { pen: Pen::Frame, path: Path2::Poly(frame.to_vec()), view: None });
     title_block(&mut pic, drawing, part, name);
+    if let (Some(t), Some(b)) = (drawing.bom, part.and_then(|p| p.bom.as_ref())) {
+        let width = TITLE_WIDTH.min(w - 2.0 * FRAME_MARGIN);
+        let corner =
+            DVec2::new(w - FRAME_MARGIN, FRAME_MARGIN + title_height(drawing.title_block.fields.len()));
+        bom::draw_table(&mut pic, b.rows(t.view), corner, width);
+    }
 
     let s = sheet.scale.factor();
     let (standard, derived) =
         split_views(drawing, sheet.scale, |v| geometry.get(&v.id).and_then(|g| g.bounds()));
     let gap = view_gap(sheet.size);
-    let (alo, ahi) = view_area(sheet.size, &drawing.title_block);
+    let (alo, ahi) = view_area(sheet.size, &drawing.title_block, bom::table_room(drawing, part));
     let mut placed = arrange(&standard, sheet.projection, s, gap);
     arrange_derived(&mut placed, &derived, gap, (ahi - alo).y);
     if placed.is_empty() {
@@ -550,6 +586,9 @@ pub fn layout_with(
             Some(p) => pic.callouts.push(p),
             None => pic.callouts_missing.push(c.id),
         }
+    }
+    if let Some(part) = part.filter(|_| !drawing.balloons.is_empty()) {
+        pic.balloons_missing = bom::draw_balloons(&mut pic, drawing, part, geometry);
     }
     pic
 }
@@ -653,7 +692,7 @@ pub fn title_values(drawing: &Drawing, part: Option<&PartData>, name: &str) -> V
 
 /// `text` at letter height `height`, made smaller (down to 2 mm) and then shortened so it
 /// fits `room` millimetres.
-fn fit_text(text: &str, height: f64, room: f64) -> (String, f64) {
+pub(crate) fn fit_text(text: &str, height: f64, room: f64) -> (String, f64) {
     let w = text_width(text);
     if w * height <= room {
         return (text.to_string(), height);
@@ -848,8 +887,8 @@ mod tests {
         // A3: 420 x 297 with a 10 mm frame. A 30 mm cube's front and top views, a gap and
         // its isometric below them make 176 mm at 2:1, which fits the 265 mm of room; at
         // 5:1 they need 413 mm. A 50 mm cube needs 318 mm at 2:1, so it goes at 1:1.
-        assert_eq!(fit_scale(&d, ex(30.0)), Scale { sheet: 2, model: 1 });
-        assert_eq!(fit_scale(&d, ex(50.0)), Scale::FULL);
-        assert_eq!(fit_scale(&d, ex(500.0)), Scale { sheet: 1, model: 10 });
+        assert_eq!(fit_scale(&d, None, ex(30.0)), Scale { sheet: 2, model: 1 });
+        assert_eq!(fit_scale(&d, None, ex(50.0)), Scale::FULL);
+        assert_eq!(fit_scale(&d, None, ex(500.0)), Scale { sheet: 1, model: 10 });
     }
 }

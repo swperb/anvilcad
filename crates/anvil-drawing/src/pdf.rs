@@ -176,12 +176,28 @@ fn content(pic: &SheetPicture) -> String {
         }
         fill(&mut out, &c.arrow);
     }
+    if !pic.balloons.is_empty() {
+        set_pen(&mut out, Pen::Balloon);
+    }
+    for b in &pic.balloons {
+        path_ops(&mut out, &b.circle);
+        out.push_str("S\n");
+        if let Some(p) = &b.leader {
+            path_ops(&mut out, p);
+            out.push_str("S\n");
+        }
+        for t in &b.dot {
+            fill(&mut out, t);
+        }
+    }
     let texts = pic
         .notes
         .iter()
         .chain(pic.dims.iter().map(|d| &d.text))
         .chain(pic.labels.iter())
-        .chain(pic.callouts.iter().flat_map(|c| c.text.iter()));
+        .chain(pic.callouts.iter().flat_map(|c| c.text.iter()))
+        .chain(pic.table.iter())
+        .chain(pic.balloons.iter().map(|b| &b.text));
     for n in texts {
         note(&mut out, n);
     }

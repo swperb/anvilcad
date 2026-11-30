@@ -1398,10 +1398,12 @@ impl AnvilApp {
                     ui.close_menu();
                     self.request(PendingAction::NewAssembly);
                 }
-                let part_open = !self.in_assembly() && !self.in_drawing();
+                let model_open = !self.in_drawing();
                 if ui
-                    .add_enabled(part_open, egui::Button::new("New Drawing"))
-                    .on_hover_text("A drawing of the open part, with the standard views")
+                    .add_enabled(model_open, egui::Button::new("New Drawing"))
+                    .on_hover_text(
+                        "A drawing of the open part or assembly, with the standard views (and a BOM table for an assembly)",
+                    )
                     .clicked()
                 {
                     ui.close_menu();

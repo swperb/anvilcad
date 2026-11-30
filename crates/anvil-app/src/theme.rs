@@ -359,6 +359,10 @@ pub enum Icon {
     DetailView,
     /// A hole callout: a hole with a leader to a line of text.
     HoleCallout,
+    /// A BOM table: a grid with its header row filled.
+    BomTable,
+    /// A balloon: a circle with a leader ending in a dot.
+    Balloon,
     ViewFront,
     ViewTop,
     ViewRight,
@@ -773,6 +777,20 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, ink: Color32,
             painter.circle_stroke(p(5.0, 11.0), 3.5 * s, ln);
             path(&[(7.5, 8.5), (10.0, 4.0), (15.0, 4.0)], hi);
             line((10.0, 1.8), (15.0, 1.8), hi);
+        }
+        Icon::BomTable => {
+            poly(&[(1.5, 3.0), (14.5, 3.0), (14.5, 5.8), (1.5, 5.8)], tint, hi);
+            poly(&[(1.5, 3.0), (14.5, 3.0), (14.5, 13.0), (1.5, 13.0)], Color32::TRANSPARENT, ln);
+            line((1.5, 9.4), (14.5, 9.4), ln);
+            line((5.0, 3.0), (5.0, 13.0), ln);
+            line((11.5, 3.0), (11.5, 13.0), ln);
+        }
+        Icon::Balloon => {
+            painter.circle_filled(p(10.0, 6.0), 4.5 * s, tint);
+            painter.circle_stroke(p(10.0, 6.0), 4.5 * s, hi);
+            line((10.0, 4.0), (10.0, 8.0), hi);
+            line((6.8, 9.2), (3.0, 13.0), ln);
+            painter.circle_filled(p(3.0, 13.0), 1.3 * s, ink);
         }
         Icon::ViewFront => cube(1),
         Icon::ViewTop => cube(2),

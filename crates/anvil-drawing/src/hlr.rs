@@ -193,7 +193,7 @@ impl Path2 {
         }
     }
 
-    fn length_estimate(&self) -> f64 {
+    pub(crate) fn length_estimate(&self) -> f64 {
         let pts = match self {
             Path2::Conic { t0, t1, .. } => {
                 (0..=32).map(|i| self.eval(t0 + (t1 - t0) * i as f64 / 32.0)).collect()
@@ -297,6 +297,9 @@ where
 pub struct ViewLine {
     pub kind: LineKind,
     pub path: Path2,
+    /// The index of the body the line was projected from, in the bodies the view was
+    /// projected from (for an assembly, which component it shows).
+    pub body: usize,
 }
 
 /// A cut face of a section view to be hatched: its boundary loops on the view plane
@@ -494,6 +497,8 @@ struct Candidate {
     role: Role,
     /// For silhouettes: the body and face the curve must stay on.
     face: Option<(usize, usize)>,
+    /// The body the curve belongs to.
+    body: usize,
 }
 
 /// Projects `solids` as seen along `axes`: every edge and silhouette, cut into visible and
@@ -531,6 +536,7 @@ pub fn project_except(
                 t1: edge.t1,
                 role,
                 face: None,
+                body: b,
             });
         }
         silhouettes(s, b, axes, size, &mut candidates);
@@ -590,7 +596,7 @@ fn join_lines(lines: Vec<ViewLine>, size: f64) -> Vec<ViewLine> {
     while i < straight.len() {
         let mut merged = false;
         for j in (i + 1)..straight.len() {
-            if straight[i].kind != straight[j].kind {
+            if straight[i].kind != straight[j].kind || straight[i].body != straight[j].body {
                 continue;
             }
             let (Path2::Line { a, b }, Path2::Line { a: c, b: d }) = (&straight[i].path, &straight[j].path)
@@ -669,6 +675,7 @@ fn silhouettes(solid: &Solid, body: usize, axes: &ViewAxes, size: f64, out: &mut
                     t1: hi + pad,
                     role: Role::Silhouette,
                     face: on,
+                    body,
                 });
             }
         };
@@ -706,6 +713,7 @@ fn silhouettes(solid: &Solid, body: usize, axes: &ViewAxes, size: f64, out: &mut
                     t1: TAU,
                     role: Role::Silhouette,
                     face: on,
+                    body,
                 });
             }
             Surface::Torus { frame, major, minor, .. } => {
@@ -721,6 +729,7 @@ fn silhouettes(solid: &Solid, body: usize, axes: &ViewAxes, size: f64, out: &mut
                             t1: TAU,
                             role: Role::Silhouette,
                             face: on,
+                            body,
                         });
                     }
                     let across = frame.z.cross(e);
@@ -739,6 +748,7 @@ fn silhouettes(solid: &Solid, body: usize, axes: &ViewAxes, size: f64, out: &mut
                                 t1: TAU,
                                 role: Role::Silhouette,
                                 face: on,
+                                body,
                             });
                         }
                     }
@@ -763,6 +773,7 @@ fn silhouettes(solid: &Solid, body: usize, axes: &ViewAxes, size: f64, out: &mut
                         geom: Geom3::Poly(pts),
                         role: Role::Silhouette,
                         face: on,
+                        body,
                     });
                 }
             }
@@ -778,6 +789,7 @@ fn silhouettes(solid: &Solid, body: usize, axes: &ViewAxes, size: f64, out: &mut
                             geom: Geom3::Poly(poly),
                             role: Role::Silhouette,
                             face: on,
+                            body,
                         });
                     }
                 }
@@ -1011,7 +1023,7 @@ impl Ctx<'_> {
                     (_, false) => LineKind::Hidden,
                 };
                 if let Some(path) = self.project_piece(&c.geom, s0, s1) {
-                    out.push(ViewLine { kind, path });
+                    out.push(ViewLine { kind, path, body: c.body });
                 }
             }
         }
@@ -1176,7 +1188,7 @@ fn remove_overlaps(
                 continue;
             }
             let bb = path.bounds();
-            kept.push((ViewLine { kind: line.kind, path }, bb));
+            kept.push((ViewLine { kind: line.kind, path, body: line.body }, bb));
         }
     }
     Ok(kept.into_iter().map(|(l, _)| l).collect())

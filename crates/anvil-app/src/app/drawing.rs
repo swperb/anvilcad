@@ -1,12 +1,14 @@
 //! Drawing mode: a drawing open in the main window instead of a part. The left pane holds
-//! the sheet's settings (size, scale, projection), the part the drawing shows and the
-//! configuration it shows, the views, the dimensions and the title block; the command bar
+//! the sheet's settings (size, scale, projection), the part or assembly the drawing shows
+//! and the configuration it shows, the views, the dimensions, an assembly drawing's BOM
+//! table and balloons, and the title block; the command bar
 //! updates the views, brings in model dimensions, adds reference dimensions and exports PDF
 //! and DXF; the view area shows the sheet. Behaviour follows `docs/re/drawings.md`.
 //!
-//! Views are projected on a background thread from the part file on disk, so the window
-//! stays responsive; the sheet shows progress and the work can be cancelled. The part file
-//! is watched, so saving the part updates the drawing.
+//! Views are projected on a background thread from the part or assembly file on disk, so
+//! the window stays responsive; the sheet shows progress and the work can be cancelled.
+//! The files are watched (for an assembly, every file it uses), so saving any of them
+//! updates the drawing.
 //!
 //! A model dimension's value can be changed from the drawing, which changes the part: the
 //! change is worked out and checked on a background thread, the part file is saved, and
@@ -16,13 +18,15 @@
 use super::AnvilApp;
 use crate::file_error::{FileFailure, FileOp};
 use crate::theme::{self, Icon, Palette, RowLook};
+use anvil_drawing::bom::{self, BalloonPicture};
 use anvil_drawing::callout::{self, CalloutPicture};
 use anvil_drawing::dims::{self, DimPicture, Pick2, Pickables, ViewContext};
 use anvil_drawing::glam::DVec2;
 use anvil_drawing::layout::{Align, Pen, SheetPicture};
 use anvil_drawing::{
-    detail, DetailDef, DisplayStyle, Drawing, PartData, Path2, Progress, Projected, Projection, Scale,
-    SectionDef, Sheet, SheetSize, TangentEdges, TitleBlock, TitleField, ViewGeometry, ViewRole, DRAWING_EXT,
+    detail, BomTable, DetailDef, DisplayStyle, Drawing, PartData, Path2, Progress, Projected, Projection,
+    Scale, SectionDef, Sheet, SheetSize, TangentEdges, TitleBlock, TitleField, ViewGeometry, ViewRole,
+    DRAWING_EXT,
 };
 use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke};
 use std::collections::HashMap;
@@ -187,6 +191,7 @@ fn derived_key(d: &Drawing) -> DerivedKey {
 enum Annotation {
     Dim(u32),
     Callout(u32),
+    Balloon(u32),
 }
 
 pub(super) struct DrawingSession {
@@ -209,6 +214,8 @@ pub(super) struct DrawingSession {
     selected_dim: Option<u32>,
     /// The selected hole callout.
     selected_callout: Option<u32>,
+    /// The selected balloon.
+    selected_balloon: Option<u32>,
     /// The projected views, by view id.
     geometry: HashMap<u32, ViewGeometry>,
     /// Why views could not be made (a section the kernel could not cut), by view id.
@@ -270,6 +277,7 @@ impl DrawingSession {
             selected: None,
             selected_dim: None,
             selected_callout: None,
+            selected_balloon: None,
             geometry: HashMap::new(),
             failed: HashMap::new(),
             part: None,
@@ -317,6 +325,15 @@ impl DrawingSession {
             .unwrap_or_else(|| "No part".into())
     }
 
+    /// "part" or "assembly", for messages about the drawing's model.
+    fn model_kind(&self) -> &'static str {
+        if self.drawing.is_assembly() {
+            "assembly"
+        } else {
+            "part"
+        }
+    }
+
     /// The progress of the running update, if one is running: the fraction done, or `None`
     /// while the part is still loading.
     fn progress(&self) -> Option<Option<f32>> {
@@ -335,11 +352,17 @@ impl DrawingSession {
         let progress = Arc::new(Progress::new());
         let (tx, rx) = channel();
         let drawing = self.drawing.clone();
+        let kind = self.model_kind();
         let p = progress.clone();
         let thread = std::thread::Builder::new().name("drawing views".into()).spawn(move || {
             let result = if model.exists() {
-                match anvil_drawing::load_part(&model, drawing.configuration.as_deref()) {
-                    Ok(part) => match anvil_drawing::project_views(&drawing, &part.bodies, part.hatch, &p) {
+                match anvil_drawing::load_model(&model, drawing.configuration.as_deref()) {
+                    Ok(part) => match anvil_drawing::project_views(
+                        &drawing,
+                        &part.bodies,
+                        &part.hatch_patterns(),
+                        &p,
+                    ) {
                         Ok(g) => {
                             let picks = g.geometry.iter().map(|(id, v)| (*id, dims::pickables(v))).collect();
                             JobResult::Done(g, Box::new(part), picks)
@@ -350,7 +373,7 @@ impl DrawingSession {
                 }
             } else {
                 JobResult::Failed(format!(
-                    "The part {} cannot be found. Put it back, or use Change Part to point the drawing at it.",
+                    "The {kind} {} cannot be found. Put it back, or use Change Part to point the drawing at it.",
                     model.display()
                 ))
             };
@@ -538,7 +561,7 @@ impl DrawingSession {
                     let geo = &self.geometry;
                     let extent = |v: &anvil_drawing::View| geo.get(&v.id).and_then(|g| g.bounds());
                     let now = self.drawing.sheet.scale;
-                    if !anvil_drawing::layout::fits(&self.drawing, now, &extent) {
+                    if !anvil_drawing::layout::fits(&self.drawing, self.part.as_ref(), now, &extent) {
                         self.fit_scale();
                         // Part of the step that added the view, so one undo takes both back.
                         if self.committed.views == self.drawing.views {
@@ -552,6 +575,13 @@ impl DrawingSession {
                 }
                 if let Some(why) = self.failed.values().next() {
                     news = format!("Views updated, but a view cannot be shown: {why}");
+                }
+                if let Some(n) = self.part.as_ref().map(|p| p.skipped.len()).filter(|n| *n > 0) {
+                    news = format!(
+                        "{news}; {n} component{} cannot be read and {} left out (see the left pane)",
+                        if n == 1 { "" } else { "s" },
+                        if n == 1 { "is" } else { "are" }
+                    );
                 }
                 news
             }
@@ -570,8 +600,9 @@ impl DrawingSession {
     /// Sets the largest standard scale at which the views fit the sheet.
     fn fit_scale(&mut self) {
         let g = &self.geometry;
-        let scale =
-            anvil_drawing::layout::fit_scale(&self.drawing, |v| g.get(&v.id).and_then(|g| g.bounds()));
+        let scale = anvil_drawing::layout::fit_scale(&self.drawing, self.part.as_ref(), |v| {
+            g.get(&v.id).and_then(|g| g.bounds())
+        });
         self.drawing.sheet.scale = scale;
         self.scale_text = scale.to_string();
     }
@@ -599,6 +630,10 @@ impl DrawingSession {
         let Some(part) = &self.part else {
             return "Model Dimensions needs the views: wait for them to update, or fix the part first".into();
         };
+        if part.is_assembly() {
+            return "Model dimensions come from a part's features; an assembly drawing has none. Use Reference Dimension to dimension its views"
+                .into();
+        }
         let new = dims::model_dimensions(&self.drawing, part, &self.geometry);
         if new.is_empty() {
             let any = self.drawing.dimensions.iter().any(|d| !d.is_reference());
@@ -630,6 +665,65 @@ impl DrawingSession {
         before != self.drawing.callouts.len()
     }
 
+    fn delete_balloon(&mut self) -> bool {
+        let Some(id) = self.selected_balloon.take() else { return false };
+        let before = self.drawing.balloons.len();
+        self.drawing.balloons.retain(|b| b.id != id);
+        before != self.drawing.balloons.len()
+    }
+
+    /// Turns the BOM table on or off. Returns a status line.
+    fn toggle_bom_table(&mut self) -> String {
+        if !self.drawing.is_assembly() {
+            return "A BOM table lists an assembly's parts; this drawing shows a part. Start a drawing from an assembly to have one"
+                .into();
+        }
+        if self.drawing.bom.take().is_some() {
+            return "BOM table removed".into();
+        }
+        self.drawing.bom = Some(BomTable::default());
+        // The table takes room from the views: lower the scale now if they no longer fit.
+        if let Some(part) = &self.part {
+            let g = &self.geometry;
+            let extent = |v: &anvil_drawing::View| g.get(&v.id).and_then(|g| g.bounds());
+            if !anvil_drawing::layout::fits(&self.drawing, Some(part), self.drawing.sheet.scale, &extent) {
+                self.fit_scale();
+                return format!(
+                    "BOM table added above the title block; the sheet scale is now {} so every view fits",
+                    self.drawing.sheet.scale
+                );
+            }
+        }
+        "BOM table added above the title block".into()
+    }
+
+    /// Balloons every BOM row that has none. Returns a status line.
+    fn insert_auto_balloons(&mut self) -> String {
+        let Some(part) = &self.part else {
+            return "Auto Balloons needs the views: wait for them to update, or fix the model first".into();
+        };
+        if !part.is_assembly() {
+            return "Balloons label an assembly's components; this drawing shows a part. Start a drawing from an assembly to balloon it"
+                .into();
+        }
+        let new = bom::auto_balloons(&self.drawing, part, &self.geometry, self.selected);
+        if new.is_empty() {
+            let rows = bom::rows(&self.drawing, part).map_or(0, |r| r.len());
+            return if rows == 0 {
+                "The assembly has no components to balloon".into()
+            } else if self.drawing.balloons.is_empty() {
+                "No front, top, side or isometric view shows a component, so nothing can be ballooned".into()
+            } else {
+                "Every row of the bill of materials already has a balloon".into()
+            };
+        }
+        let n = new.len();
+        for b in new {
+            self.drawing.add_balloon(b);
+        }
+        format!("Added {n} balloon{}, numbered from the bill of materials", if n == 1 { "" } else { "s" })
+    }
+
     /// Deletes the selected section or detail view and the views made from it. Returns a
     /// status line, or `None` when no such view is selected.
     fn delete_view(&mut self) -> Option<String> {
@@ -649,6 +743,10 @@ impl DrawingSession {
         let Some(part) = &self.part else {
             return "Hole Callouts needs the views: wait for them to update, or fix the part first".into();
         };
+        if part.is_assembly() {
+            return "Hole callouts come from a part's Hole features; open a drawing of the part to call them out"
+                .into();
+        }
         if part.holes.is_empty() {
             return "The part has no Hole feature to call out".into();
         }
@@ -765,19 +863,34 @@ impl AnvilApp {
         self.drw.is_some()
     }
 
-    /// Starts a drawing of the open part, with the standard views and an isometric. The
-    /// part must have been saved, because the drawing refers to its file.
+    /// Starts a drawing of the open part or assembly, with the standard views and an
+    /// isometric, and for an assembly a BOM table. The file must have been saved, because
+    /// the drawing refers to it.
     pub(super) fn new_drawing(&mut self) {
         if self.in_drawing() {
-            self.message =
-                Some(("New Drawing".into(), "Open the part to draw first, then choose New Drawing.".into()));
+            self.message = Some((
+                "New Drawing".into(),
+                "Open the part or assembly to draw first, then choose New Drawing.".into(),
+            ));
             return;
         }
         if self.in_assembly() {
-            self.message = Some((
-                "New Drawing".into(),
-                "Drawings of assemblies are not supported yet. Open a part, then choose New Drawing.".into(),
-            ));
+            let Some(file) = self.asm.as_ref().and_then(|a| a.path.clone()) else {
+                self.message = Some((
+                    "New Drawing".into(),
+                    "Save the assembly first: a drawing shows an assembly file, and updates when it or its parts change."
+                        .into(),
+                ));
+                return;
+            };
+            let file = std::path::absolute(&file).unwrap_or(file);
+            let mut d = Drawing::standard(String::new(), Sheet::default());
+            d.set_model(&file, None);
+            d.bom = Some(BomTable::default());
+            let mut s = DrawingSession::new(d, None);
+            s.fit_pending = true;
+            self.enter_drawing(s);
+            self.status = "New drawing of the assembly: projecting the views".into();
             return;
         }
         let Some(part) = self.path.clone() else {
@@ -899,6 +1012,9 @@ impl AnvilApp {
         }
         if s.selected_callout.is_some_and(|id| !s.drawing.callouts.iter().any(|c| c.id == id)) {
             s.selected_callout = None;
+        }
+        if s.selected_balloon.is_some_and(|id| !s.drawing.balloons.iter().any(|b| b.id == id)) {
+            s.selected_balloon = None;
         }
         if part_changed
             || s.projected_for != Some(s.drawing.sheet.projection)
@@ -1045,7 +1161,7 @@ impl AnvilApp {
         }
     }
 
-    /// Deletes the selected dimension, callout, or section or detail view (Delete).
+    /// Deletes the selected dimension, callout, balloon, or section or detail view (Delete).
     /// Returns true if there was one.
     pub(super) fn drawing_delete(&mut self) -> bool {
         let Some(s) = &mut self.drw else { return false };
@@ -1054,6 +1170,9 @@ impl AnvilApp {
             true
         } else if s.delete_callout() {
             self.status = "Hole callout deleted".into();
+            true
+        } else if s.delete_balloon() {
+            self.status = "Balloon deleted".into();
             true
         } else if let Some(m) = s.delete_view() {
             self.status = m;
@@ -1077,6 +1196,34 @@ impl AnvilApp {
             return;
         }
         self.status = s.insert_hole_callouts();
+    }
+
+    /// Turns the drawing's BOM table on or off (BOM Table).
+    pub(super) fn drawing_bom_table(&mut self) {
+        let Some(s) = &mut self.drw else {
+            self.message = Some((
+                "BOM Table".into(),
+                "Open or start a drawing of an assembly to give it a BOM table.".into(),
+            ));
+            return;
+        };
+        self.status = s.toggle_bom_table();
+    }
+
+    /// Balloons every row of the bill of materials that has none (Auto Balloons).
+    pub(super) fn drawing_auto_balloons(&mut self) {
+        let Some(s) = &mut self.drw else {
+            self.message = Some((
+                "Auto Balloons".into(),
+                "Open or start a drawing of an assembly to balloon its components.".into(),
+            ));
+            return;
+        };
+        if s.job.is_some() {
+            self.status = "The views are still updating; Auto Balloons works once they are done".into();
+            return;
+        }
+        self.status = s.insert_auto_balloons();
     }
 
     /// Turns the Section View tool on or off.
@@ -1124,7 +1271,12 @@ impl AnvilApp {
             return;
         }
         let Some(part) = self.file_dialog("Change Part", || {
-            rfd::FileDialog::new().add_filter("AnvilCAD part", &[anvil_model::PART_EXT]).pick_file()
+            rfd::FileDialog::new()
+                .add_filter(
+                    "AnvilCAD part or assembly",
+                    &[anvil_model::PART_EXT, anvil_model::assembly::ASSEMBLY_EXT],
+                )
+                .pick_file()
         }) else {
             return;
         };
@@ -1132,6 +1284,10 @@ impl AnvilApp {
         let part = std::path::absolute(&part).unwrap_or(part);
         let path = s.path.clone();
         s.drawing.set_model(&part, path.as_deref());
+        if !s.drawing.is_assembly() {
+            // A part has no bill of materials; the balloons stay, unattached, for Undo.
+            s.drawing.bom = None;
+        }
         s.fit_pending = s.geometry.is_empty();
         s.start_update();
         self.status = format!("The drawing now shows {}", s.part_name());
@@ -1161,6 +1317,9 @@ impl AnvilApp {
                 if stamp != s.part_stamp {
                     s.start_update();
                     self.status = format!("{} changed: updating views", s.part_name());
+                } else if s.part.as_ref().is_some_and(|p| p.files_changed()) {
+                    s.start_update();
+                    self.status = format!("A file {} uses changed: updating views", s.part_name());
                 }
             }
         }
@@ -1187,6 +1346,8 @@ impl AnvilApp {
         let tool_on = self.drw.as_ref().is_some_and(|s| s.tool.is_some());
         let section_on = self.drw.as_ref().is_some_and(|s| s.section_tool.is_some());
         let detail_on = self.drw.as_ref().is_some_and(|s| s.detail_tool.is_some());
+        let assembly = self.drw.as_ref().is_some_and(|s| s.drawing.is_assembly());
+        let table_on = self.drw.as_ref().is_some_and(|s| s.drawing.bom.is_some());
         let mark = |ui: &egui::Ui, r: egui::Rect| {
             ui.painter().rect_stroke(
                 r,
@@ -1222,9 +1383,14 @@ impl AnvilApp {
         });
         theme::group_rule(ui);
         theme::command_group(ui, "Annotate", |ui| {
-            let r = ui.add_enabled_ui(ready, |ui| {
+            let r = ui.add_enabled_ui(ready && !assembly, |ui| {
                 theme::command_button(ui, Icon::ModelDimensions, "Model Dimensions", None)
                     .on_hover_text("Bring the part's sketch dimensions and extrude depths into the views")
+                    .on_disabled_hover_text(if assembly {
+                        "Model dimensions come from a part's features; an assembly drawing has none"
+                    } else {
+                        "Wait for the views to update"
+                    })
             });
             if r.inner.clicked() {
                 self.drawing_model_dimensions();
@@ -1240,17 +1406,54 @@ impl AnvilApp {
             if r.inner.clicked() {
                 self.drawing_reference_dimension();
             }
-            let r = ui.add_enabled_ui(ready, |ui| {
+            let r = ui.add_enabled_ui(ready && !assembly, |ui| {
                 theme::command_button(ui, Icon::HoleCallout, "Hole Callouts", None)
                     .on_hover_text("Call out the part's Hole features: type, sizes and count")
+                    .on_disabled_hover_text(if assembly {
+                        "Hole callouts come from a part's Hole features; draw the part to call them out"
+                    } else {
+                        "Wait for the views to update"
+                    })
             });
             if r.inner.clicked() {
                 self.drawing_hole_callouts();
             }
+            let r = ui.add_enabled_ui(ready && assembly, |ui| {
+                theme::command_button(ui, Icon::BomTable, "BOM Table", None)
+                    .on_hover_text("Show or hide the bill of materials above the title block")
+                    .on_disabled_hover_text(if assembly {
+                        "Wait for the views to update"
+                    } else {
+                        "A BOM table lists an assembly's parts; start a drawing from an assembly"
+                    })
+            });
+            if table_on && assembly {
+                mark(ui, r.response.rect);
+            }
+            if r.inner.clicked() {
+                self.drawing_bom_table();
+            }
+            let r = ui.add_enabled_ui(ready && assembly, |ui| {
+                theme::command_button(ui, Icon::Balloon, "Auto Balloons", None)
+                    .on_hover_text(
+                        "Balloon each row of the bill of materials that has none, in the selected view or the first that shows it",
+                    )
+                    .on_disabled_hover_text(if assembly {
+                        "Wait for the views to update"
+                    } else {
+                        "Balloons label an assembly's components; start a drawing from an assembly"
+                    })
+            });
+            if r.inner.clicked() {
+                self.drawing_auto_balloons();
+            }
         });
         theme::group_rule(ui);
         theme::command_group(ui, "Part", |ui| {
-            if theme::command_button(ui, Icon::Part, "Change Part", None).clicked() {
+            if theme::command_button(ui, Icon::Part, "Change Part", None)
+                .on_hover_text("Point the drawing at another part or assembly")
+                .clicked()
+            {
                 self.change_drawing_part();
             }
         });
@@ -1343,15 +1546,29 @@ impl AnvilApp {
         let Some(s) = &mut self.drw else { return };
 
         ui.add_space(6.0);
-        theme::section_label(ui, "Part");
+        let assembly = s.drawing.is_assembly();
+        theme::section_label(ui, if assembly { "Assembly" } else { "Part" });
         let look = RowLook { error: s.problem.is_some(), ..Default::default() };
-        let mut row = theme::tree_row(ui, Icon::Part, &s.part_name(), look);
+        let icon = if assembly { Icon::Assembly } else { Icon::Part };
+        let mut row = theme::tree_row(ui, icon, &s.part_name(), look);
         if let Some(p) = s.model_path() {
             row = row.on_hover_text(p.display().to_string());
         }
         let _ = row;
-        // The configuration shown, once the part is in.
-        if let Some(part) = &s.part {
+        if let Some(part) = s.part.as_ref().filter(|p| !p.skipped.is_empty()) {
+            let n = part.skipped.len();
+            ui.label(
+                RichText::new(format!(
+                    "{n} component{} cannot be read and {} left out of the views: {}. Put the file back or fix it in the assembly.",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "is" } else { "are" },
+                    part.skipped.join("; ")
+                ))
+                .color(pal.error),
+            );
+        }
+        // The configuration shown, once the part is in (assemblies have none).
+        if let Some(part) = s.part.as_ref().filter(|p| !p.is_assembly()) {
             let names = part.configurations.clone();
             let current = s.drawing.configuration.clone();
             let shown = current.clone().unwrap_or_else(|| format!("As saved ({})", part.configuration));
@@ -1402,7 +1619,116 @@ impl AnvilApp {
         self.drawing_view_pane(ui);
         self.drawing_dimensions_pane(ui);
         self.drawing_callouts_pane(ui);
+        self.drawing_bom_pane(ui);
         self.title_block_pane(ui);
+    }
+
+    /// The left pane's BOM table and Balloons sections, for an assembly drawing.
+    fn drawing_bom_pane(&mut self, ui: &mut egui::Ui) {
+        let pal = Palette::of(ui);
+        let Some(s) = &mut self.drw else { return };
+        if !s.drawing.is_assembly() {
+            return;
+        }
+        ui.add_space(6.0);
+        theme::section_label(ui, "BOM table");
+        let mut on = s.drawing.bom.is_some();
+        let mut status = None;
+        if ui.checkbox(&mut on, "Show above the title block").changed() {
+            status = Some(s.toggle_bom_table());
+        }
+        if let Some(t) = &mut s.drawing.bom {
+            egui::Grid::new("drawing-bom").num_columns(2).min_col_width(92.0).spacing([8.0, 6.0]).show(
+                ui,
+                |ui| {
+                    let name = ui.label("Lists").id;
+                    egui::ComboBox::from_id_salt("drawing-bom-view")
+                        .width(150.0)
+                        .selected_text(t.view.label())
+                        .show_ui(ui, |ui| {
+                            for v in [
+                                anvil_model::assembly::BomView::TopLevel,
+                                anvil_model::assembly::BomView::PartsOnly,
+                                anvil_model::assembly::BomView::Indented,
+                            ] {
+                                ui.selectable_value(&mut t.view, v, v.label());
+                            }
+                        })
+                        .response
+                        .labelled_by(name);
+                    ui.end_row();
+                },
+            );
+        }
+        if let Some(rows) = s.part.as_ref().and_then(|p| bom::rows(&s.drawing, p)) {
+            let n = rows.len();
+            ui.label(
+                RichText::new(format!(
+                    "{n} row{} from the assembly's bill of materials; it follows the assembly when it is saved.",
+                    if n == 1 { "" } else { "s" }
+                ))
+                .color(pal.text_weak),
+            );
+        }
+
+        ui.add_space(6.0);
+        theme::section_label(ui, "Balloons");
+        let pic = s.picture();
+        let n = s.drawing.balloons.len();
+        if n == 0 {
+            ui.label(
+                RichText::new("None yet. Auto Balloons numbers each component from the bill of materials.")
+                    .color(pal.text_weak),
+            );
+        } else {
+            ui.label(format!("{n} balloon{}", if n == 1 { "" } else { "s" }));
+        }
+        let missing = pic.balloons_missing.len();
+        if missing > 0 && s.part.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{missing} balloon{} no longer {} a component (removed, hidden, or not seen in {} view). {} left out of PDF and DXF.",
+                        if missing == 1 { "" } else { "s" },
+                        if missing == 1 { "finds" } else { "find" },
+                        if missing == 1 { "its" } else { "their" },
+                        if missing == 1 { "It is" } else { "They are" },
+                    ))
+                    .color(pal.error),
+                );
+                if theme::secondary_button(ui, "Remove").clicked() {
+                    let gone = pic.balloons_missing.clone();
+                    s.drawing.balloons.retain(|b| !gone.contains(&b.id));
+                }
+            });
+        }
+        if let Some(id) = s.selected_balloon {
+            let b = s.drawing.balloons.iter().find(|b| b.id == id);
+            let number = pic.balloons.iter().find(|p| p.id == id).map(|p| p.text.text.clone());
+            let name =
+                b.zip(s.part.as_ref()).and_then(|(b, p)| p.bom.as_ref()?.names.get(&b.component).cloned());
+            if let Some(b) = b {
+                ui.add_space(4.0);
+                let title = match &number {
+                    Some(n) => format!("Balloon {n}"),
+                    None => "Balloon (not attached)".into(),
+                };
+                ui.label(RichText::new(title).strong());
+                let on = name.unwrap_or_else(|| format!("component {:?}", b.component));
+                ui.label(
+                    RichText::new(format!(
+                        "On {on}. Its number comes from the bill of materials. Drag it to move it."
+                    ))
+                    .color(pal.text_weak),
+                );
+                if theme::secondary_button(ui, "Delete").clicked() {
+                    s.delete_balloon();
+                }
+            }
+        }
+        if let Some(m) = status {
+            self.status = m;
+        }
     }
 
     /// The left pane's options for the Section View and Detail View tools, while one is on.
@@ -1575,10 +1901,12 @@ impl AnvilApp {
         let model = s.drawing.dimensions.iter().filter(|d| !d.is_reference()).count();
         let reference = s.drawing.dimensions.len() - model;
         if s.drawing.dimensions.is_empty() {
-            ui.label(
-                RichText::new("None yet. Model Dimensions brings in the part's; Reference Dimension measures the views.")
-                    .color(pal.text_weak),
-            );
+            let hint = if s.drawing.is_assembly() {
+                "None yet. Reference Dimension measures the views."
+            } else {
+                "None yet. Model Dimensions brings in the part's; Reference Dimension measures the views."
+            };
+            ui.label(RichText::new(hint).color(pal.text_weak));
         } else {
             ui.label(format!("{model} model, {reference} reference"));
         }
@@ -1801,6 +2129,7 @@ impl AnvilApp {
         if let Some(id) = edit_dim {
             s.selected_dim = Some(id);
             s.selected_callout = None;
+            s.selected_balloon = None;
             s.selected = None;
             s.value.dim = None;
             s.value.focus = true;
@@ -1827,9 +2156,19 @@ impl AnvilApp {
             let inside = |(lo, hi): (DVec2, DVec2)| {
                 p.x >= lo.x - 0.5 && p.x <= hi.x + 0.5 && p.y >= lo.y - 0.5 && p.y <= hi.y + 0.5
             };
-            pic.dims.iter().find(|d| inside(d.text_box)).map(|d| Annotation::Dim(d.id)).or_else(|| {
-                pic.callouts.iter().find(|c| inside(c.text_box)).map(|c| Annotation::Callout(c.id))
-            })
+            pic.dims
+                .iter()
+                .find(|d| inside(d.text_box))
+                .map(|d| Annotation::Dim(d.id))
+                .or_else(|| {
+                    pic.callouts.iter().find(|c| inside(c.text_box)).map(|c| Annotation::Callout(c.id))
+                })
+                .or_else(|| {
+                    pic.balloons
+                        .iter()
+                        .find(|b| b.centre.distance(p) <= b.radius + 0.5)
+                        .map(|b| Annotation::Balloon(b.id))
+                })
         };
         let placed = |id: u32| pic.views.iter().find(|v| v.id == id).copied();
         // Drag a dimension's value or a callout's text to move it; drag anywhere else to pan.
@@ -1840,12 +2179,21 @@ impl AnvilApp {
                     s.dragging = true;
                     s.selected_dim = Some(id);
                     s.selected_callout = None;
+                    s.selected_balloon = None;
                     s.selected = None;
                 }
                 Some(Annotation::Callout(id)) => {
                     s.dragging = true;
                     s.selected_callout = Some(id);
                     s.selected_dim = None;
+                    s.selected_balloon = None;
+                    s.selected = None;
+                }
+                Some(Annotation::Balloon(id)) => {
+                    s.dragging = true;
+                    s.selected_balloon = Some(id);
+                    s.selected_dim = None;
+                    s.selected_callout = None;
                     s.selected = None;
                 }
                 None => {}
@@ -1856,6 +2204,7 @@ impl AnvilApp {
             let delta = DVec2::new(d.x as f64, -d.y as f64) / sv.zoom as f64;
             let dim = s.selected_dim.filter(|_| s.dragging);
             let call = s.selected_callout.filter(|_| s.dragging);
+            let balloon = s.selected_balloon.filter(|_| s.dragging);
             if let Some(id) = dim {
                 let view = s.drawing.dimension(id).map(|x| x.view);
                 let o = view.and_then(|v| s.drawing.view_orientation(v));
@@ -1869,6 +2218,13 @@ impl AnvilApp {
                 let vs = view.and_then(placed).map_or(1.0, |p| p.scale);
                 if let (Some(o), Some(c)) = (o, s.drawing.callout_mut(id)) {
                     callout::move_text(c, o, delta / vs);
+                }
+            } else if let Some(id) = balloon {
+                let drawn = pic.balloons.iter().find(|b| b.id == id).map(|b| b.centre);
+                let view = s.drawing.balloons.iter().find(|b| b.id == id).map(|b| b.view);
+                if let (Some(c), Some(v), Some(b)) = (drawn, view.and_then(placed), s.drawing.balloon_mut(id))
+                {
+                    bom::move_balloon(b, c, v.origin, v.scale, delta);
                 }
             } else {
                 sv.centre -= delta;
@@ -1903,7 +2259,7 @@ impl AnvilApp {
                 Stroke::NONE,
             ));
         }
-        for n in pic.notes.iter().chain(pic.labels.iter()) {
+        for n in pic.notes.iter().chain(pic.labels.iter()).chain(pic.table.iter()) {
             paint_note(&painter, &to_screen, n, zoom, INK);
         }
 
@@ -1930,6 +2286,16 @@ impl AnvilApp {
                 INK
             };
             paint_callout(&painter, &to_screen, c, zoom, colour);
+        }
+        for b in &pic.balloons {
+            let colour = if s.selected_balloon == Some(b.id) {
+                pal.select
+            } else if hover_ann == Some(Annotation::Balloon(b.id)) {
+                pal.select.gamma_multiply(0.7)
+            } else {
+                INK
+            };
+            paint_balloon(&painter, &to_screen, b, zoom, colour);
         }
 
         // Which view the pointer is over.
@@ -2156,16 +2522,25 @@ impl AnvilApp {
                 Some(Annotation::Dim(id)) => {
                     s.selected_dim = Some(id);
                     s.selected_callout = None;
+                    s.selected_balloon = None;
                     s.selected = None;
                 }
                 Some(Annotation::Callout(id)) => {
                     s.selected_callout = Some(id);
                     s.selected_dim = None;
+                    s.selected_balloon = None;
+                    s.selected = None;
+                }
+                Some(Annotation::Balloon(id)) => {
+                    s.selected_balloon = Some(id);
+                    s.selected_dim = None;
+                    s.selected_callout = None;
                     s.selected = None;
                 }
                 None => {
                     s.selected_dim = None;
                     s.selected_callout = None;
+                    s.selected_balloon = None;
                     s.selected = hover_view;
                 }
             }
@@ -2185,6 +2560,8 @@ impl AnvilApp {
                     status = Some("Dimension deleted".into());
                 } else if s.delete_callout() {
                     status = Some("Hole callout deleted".into());
+                } else if s.delete_balloon() {
+                    status = Some("Balloon deleted".into());
                 } else if let Some(m) = s.delete_view() {
                     status = Some(m);
                 }
@@ -2214,6 +2591,7 @@ impl AnvilApp {
                 } else {
                     s.selected_dim = None;
                     s.selected_callout = None;
+                    s.selected_balloon = None;
                     s.selected = None;
                 }
             }
@@ -2249,7 +2627,7 @@ impl AnvilApp {
             Some((
                 match f {
                     Some(f) => format!("Updating views... {:.0}%", f * 100.0),
-                    None => "Updating views: loading the part...".to_string(),
+                    None => format!("Updating views: loading the {}...", s.model_kind()),
                 },
                 false,
             ))
@@ -2341,7 +2719,7 @@ fn paint_path(
     colour: Color32,
 ) {
     let pts: Vec<Pos2> = path.points(0.3 / zoom as f64).into_iter().map(to_screen).collect();
-    let thick = matches!(pen, Pen::Visible | Pen::CutEnds);
+    let thick = matches!(pen, Pen::Visible | Pen::CutEnds | Pen::TableBorder);
     let width = (pen.width() as f32 * zoom).max(if thick { 1.2 } else { 0.8 });
     let stroke = Stroke::new(width, colour);
     match pen.dash() {
@@ -2375,6 +2753,27 @@ fn paint_callout(
     for n in &c.text {
         paint_note(painter, to_screen, n, zoom, colour);
     }
+}
+
+fn paint_balloon(
+    painter: &egui::Painter,
+    to_screen: &dyn Fn(DVec2) -> Pos2,
+    b: &BalloonPicture,
+    zoom: f32,
+    colour: Color32,
+) {
+    paint_path(painter, to_screen, &b.circle, Pen::Balloon, zoom, colour);
+    if let Some(l) = &b.leader {
+        paint_path(painter, to_screen, l, Pen::Balloon, zoom, colour);
+    }
+    for t in &b.dot {
+        painter.add(egui::Shape::convex_polygon(
+            t.iter().map(|p| to_screen(*p)).collect(),
+            colour,
+            Stroke::NONE,
+        ));
+    }
+    paint_note(painter, to_screen, &b.text, zoom, colour);
 }
 
 fn paint_dim(
@@ -2879,6 +3278,153 @@ mod tests {
         }
         assert!(f.entities.iter().any(|e| e.get(1).is_some_and(|t| t.starts_with("CBORE"))));
         let pdf = dir.join("h.pdf");
+        app.queue_file_dialog(Some(pdf.clone()));
+        app.run_builtin(&ctx, "Export PDF").expect("export");
+        assert!(std::fs::metadata(&pdf).is_ok_and(|m| m.len() > 1000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 40-wide block with two 10-wide blocks on it, saved: the assembly file.
+    fn two_part_assembly(dir: &Path) -> (PathBuf, anvil_model::assembly::Assembly, [u32; 3]) {
+        use anvil_kernel::{v3, Frame};
+        use anvil_model::{CustomProperty, PropertyKind};
+        let prop =
+            |n: &str, v: &str| CustomProperty { name: n.into(), kind: PropertyKind::Text, value: v.into() };
+        let mut base = block_part(40.0);
+        base.custom_properties = vec![prop("PartNo", "BASE-1"), prop("Description", "Base plate")];
+        base.save(&dir.join("base.anvprt")).expect("base");
+        let mut pin = block_part(10.0);
+        pin.custom_properties = vec![prop("PartNo", "PIN-2"), prop("Description", "Locating pin")];
+        pin.save(&dir.join("pin.anvprt")).expect("pin");
+        let mut asm = anvil_model::assembly::Assembly::new();
+        let at = |x: f64| Frame { origin: v3(x, 20.0, 0.0), ..Frame::WORLD };
+        let b = asm.add_component("base.anvprt", None, Frame::WORLD);
+        let p1 = asm.add_component("pin.anvprt", None, at(5.0));
+        let p2 = asm.add_component("pin.anvprt", None, at(25.0));
+        let file = dir.join("frame.anvasm");
+        asm.save(&file).expect("assembly");
+        (file, asm, [b, p1, p2])
+    }
+
+    #[test]
+    fn an_assembly_drawing_has_a_bom_table_and_balloons_that_save_undo_and_follow_the_assembly() {
+        let ctx = egui::Context::default();
+        let mut app = AnvilApp::new(&ctx, None, None, None);
+        let dir = temp_dir("assembly");
+        let (asm_file, mut asm, [_, pin1, pin2]) = two_part_assembly(&dir);
+        app.open_path(&asm_file);
+        settle(&ctx, &mut app);
+        app.run_builtin(&ctx, "New Drawing").expect("command");
+        settle(&ctx, &mut app);
+        {
+            let s = app.drw.as_ref().expect("drawing");
+            assert!(s.problem.is_none(), "{:?}", s.problem);
+            assert!(s.drawing.is_assembly() && s.drawing.bom.is_some());
+            let table: Vec<String> = s.picture().table.iter().map(|n| n.text.clone()).collect();
+            assert_eq!(
+                table,
+                [
+                    "ITEM NO.",
+                    "PART NUMBER",
+                    "DESCRIPTION",
+                    "QTY.",
+                    "1",
+                    "BASE-1",
+                    "Base plate",
+                    "1",
+                    "2",
+                    "PIN-2",
+                    "Locating pin",
+                    "2"
+                ]
+            );
+            assert!(!s.can_undo(), "making the drawing is not a step to undo");
+        }
+        // Part-only commands say why they do nothing here.
+        app.run_builtin(&ctx, "Model Dimensions").expect("command");
+        assert!(app.status.starts_with("Model dimensions come from a part's features"), "{}", app.status);
+
+        app.run_builtin(&ctx, "Auto Balloons").expect("command");
+        assert_eq!(app.status, "Added 2 balloons, numbered from the bill of materials");
+        step(&ctx, &mut app);
+        app.run_builtin(&ctx, "Auto Balloons").expect("command");
+        assert_eq!(app.status, "Every row of the bill of materials already has a balloon");
+        let numbers = |app: &AnvilApp| -> Vec<String> {
+            let s = app.drw.as_ref().expect("drawing");
+            let mut v: Vec<String> = s.picture().balloons.iter().map(|b| b.text.text.clone()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(numbers(&app), ["1", "2"]);
+
+        // Save, reopen: the table and balloons come back.
+        let file = dir.join("frame.anvdrw");
+        app.queue_file_dialog(Some(file.clone()));
+        app.save_drawing(false);
+        let saved = Drawing::load(&file).expect("saved");
+        assert_eq!(
+            (saved.model.as_str(), saved.balloons.len(), saved.bom.is_some()),
+            ("frame.anvasm", 2, true)
+        );
+        app.leave_drawing();
+        app.open_path(&file);
+        settle(&ctx, &mut app);
+        assert_eq!(numbers(&app), ["1", "2"]);
+
+        // Delete a balloon and undo it; turn the table off and undo that.
+        let first = app.drw.as_ref().map(|s| s.drawing.balloons[0].id).expect("balloon");
+        if let Some(s) = &mut app.drw {
+            s.selected_balloon = Some(first);
+        }
+        app.run_builtin(&ctx, "Delete").expect("delete");
+        assert_eq!(app.status, "Balloon deleted");
+        step(&ctx, &mut app);
+        assert_eq!(numbers(&app), ["2"]);
+        app.undo();
+        step(&ctx, &mut app);
+        assert_eq!(numbers(&app), ["1", "2"]);
+        app.run_builtin(&ctx, "BOM Table").expect("command");
+        assert_eq!(app.status, "BOM table removed");
+        step(&ctx, &mut app);
+        assert!(app.drw.as_ref().is_some_and(|s| s.picture().table.is_empty()));
+        app.undo();
+        step(&ctx, &mut app);
+        assert!(app.drw.as_ref().is_some_and(|s| !s.picture().table.is_empty()));
+
+        // The ballooned pin is removed from the assembly and saved: the drawing follows, its
+        // balloon no longer attaches, and Auto Balloons labels the other pin.
+        let ballooned_pin = app
+            .drw
+            .as_ref()
+            .map(|s| s.drawing.balloons.iter().any(|b| b.component == [pin1]))
+            .expect("drawing");
+        assert!(ballooned_pin);
+        asm.delete_component(pin1);
+        asm.save(&asm_file).expect("assembly");
+        app.run_builtin(&ctx, "Update Views").expect("update");
+        settle(&ctx, &mut app);
+        {
+            let s = app.drw.as_ref().expect("drawing");
+            let pic = s.picture();
+            assert_eq!(pic.balloons_missing.len(), 1);
+            let qty: Vec<String> = pic.table.iter().map(|n| n.text.clone()).collect();
+            assert_eq!(qty[8..], ["2", "PIN-2", "Locating pin", "1"]);
+        }
+        app.run_builtin(&ctx, "Auto Balloons").expect("command");
+        assert_eq!(app.status, "Added 1 balloon, numbered from the bill of materials");
+        step(&ctx, &mut app);
+        assert!(app.drw.as_ref().is_some_and(|s| s.drawing.balloons.iter().any(|b| b.component == [pin2])));
+        assert_eq!(numbers(&app), ["1", "2"]);
+
+        // PDF and DXF carry the table and the attached balloons only.
+        let out = dir.join("frame.dxf");
+        app.queue_file_dialog(Some(out.clone()));
+        app.run_builtin(&ctx, "Export DXF").expect("export");
+        let f = anvil_drawing::dxf::read_dxf(&std::fs::read_to_string(&out).expect("written")).expect("dxf");
+        let circles = f.entities.iter().filter(|e| e.kind == "CIRCLE" && e.layer() == "BALLOONS").count();
+        assert_eq!(circles, 2);
+        assert!(f.entities.iter().any(|e| e.layer() == "BOM" && e.get(1) == Some("BASE-1")));
+        let pdf = dir.join("frame.pdf");
         app.queue_file_dialog(Some(pdf.clone()));
         app.run_builtin(&ctx, "Export PDF").expect("export");
         assert!(std::fs::metadata(&pdf).is_ok_and(|m| m.len() > 1000));

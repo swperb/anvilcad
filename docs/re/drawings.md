@@ -11,7 +11,7 @@ configuration, and DXF output; it is specified in the sections from "Dimensions"
 third slice (issue #98) adds section views (full and offset) hatched by material, detail
 views and hole callouts; it is specified in "Section views", "Hatching", "Detail views" and
 "Hole callouts". Assembly drawings with a bill of materials and balloons, the rest of #98,
-are specified in "Assembly drawings, BOM tables and balloons" but not yet built (#210).
+are specified in "Assembly drawings, BOM tables and balloons" and built in the fourth slice (#210).
 The first slice of the dimension refinements (issue #204) lets a model dimension's value be
 changed from the drawing, which changes the part, and adds fillet radii, chamfer distances
 and revolve angles to the model dimensions; it is specified in "Model dimensions" and
@@ -24,7 +24,8 @@ This specification was written before the implementation, which is in
 and the same app module. The third slice is in `section.rs` (section views and hatching),
 `detail.rs` (detail views) and `callout.rs` (hole callouts). The #204 slice is in `dims.rs`
 (the new model dimensions), `edit.rs` (changing a model dimension in the part) and the app
-module.
+module. The fourth slice is in `bom.rs` (the BOM table and balloons), `lib.rs` (loading
+an assembly's bodies and bill of materials) and the app module.
 
 ## How this was studied
 
@@ -82,6 +83,18 @@ module.
   `HIDD_DYNPARAM_TOOLS_DLG.htm` and `c_Moving_and_Copying_Dimensions.htm` were tried and
   are missing. As before, no SOLIDWORKS software or file was used and REA's analysis
   tools were not run, since the only inputs are prose documents.
+- **Assembly drawings (#210).** BOM tables and balloons were studied the same way on
+  2026-11-30 (S111 to S120, with S103 to S106 read again), with REA (`rea-agents`
+  6.10.1, and the `third_party/rea` submodule at `3fc0075`) and its
+  `reverse-engineer-anything` skill's habit of separating observations, inferences,
+  decisions and unknowns. Pages were found from the links inside S103 to S106. The 2025
+  pages `HIDD_DVE_BALLOON_PROPS.htm`, `HIDD_DVE_BALLOON.htm`, `c_bom_tables.htm`,
+  `t_inserting_bom_tables.htm`, `HIDD_OPTIONS_BALLOONS.htm`, `HIDD_OPTIONS_BOM.htm`,
+  `c_table_anchors.htm`, `t_setting_table_anchors.htm`, `HIDD_OPTIONS_TABLES_BOM.htm`,
+  `c_BOM_Item_Numbers.htm`, `c_balloon_leaders.htm` and
+  `HIDD_OPTIONS_ANNOTATIONS_BALLOONS.htm` were tried and are missing. As before, no
+  SOLIDWORKS software or file was used, pictures were not available, and REA's analysis
+  tools were not run, since the only inputs are prose documents.
 - **Standards.** Paper sizes and line widths are not given in the SOLIDWORKS help. They come
   from the published standards ISO 216 (A sizes), ASME Y14.1 (inch sizes) and ISO 128 (line
   types and widths), and are marked as such.
@@ -93,7 +106,7 @@ Base A is `https://help.solidworks.com/2025/English/SolidWorks/sldworks/`. Base 
 `https://help.solidworks.com/2024/English/api/sldworksapi/`; enumeration pages there are
 named `SOLIDWORKS.Interop.swconst~SOLIDWORKS.Interop.swconst.<Enum>.html` and interface
 pages `SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.<Interface>.html`. S1 to S54 were
-read on 2026-11-24, S60 to S72 on 2026-11-25 and S107 to S110 on 2026-11-29, in the same way (the second slice also
+read on 2026-11-24, S60 to S72 on 2026-11-25, S107 to S110 on 2026-11-29 and S111 to S120 on 2026-11-30, in the same way (the second slice also
 tried `c_dangling_dimensions.htm`, `c_title_blocks.htm`, `c_sheet_formats.htm`,
 `c_dxf_dwg_files.htm`, `HIDD_OPTIONS_DIMS.htm`, `c_marked_for_drawing.htm` and
 `c_custom_properties.htm` under base A; all were missing). D1 is Autodesk's published DXF
@@ -187,6 +200,15 @@ material.
 | S108 | Dimensions in configurations | A + `r_Dimensions_in_Configurations.htm` | 2025 |
 | S109 | Changing dimensions by configuration | A + `t_changing_dimensions_by_configuration.htm` | 2025 |
 | S110 | Chamfer dimensions | A + `c_chamfer_dimensions.htm` | 2025 |
+| S111 | Document Properties: balloons | A + `HIDD_Options_Balloons_new.htm` | 2025 |
+| S112 | Inserting auto balloons into a drawing view | A + `t_Inserting_Auto_Balloons.htm` | 2025 |
+| S113 | Updating balloons made with Auto Balloon | A + `t_updating_balloons.htm` | 2025 |
+| S114 | Inserting a bill of materials into a drawing | A + `t_Inserting_a_Bill_of_Materials_into_a_Drawing.htm` | 2025 |
+| S115 | Document Properties: bill of materials | A + `HIDD_Options_bom_tables.htm` | 2025 |
+| S116 | Balloon PropertyManager | A + `r_annotations_balloon_propertymanager.htm` | 2025 |
+| S117 | Reattachable balloons | A + `t_Reattachable_Balloons.htm` | 2025 |
+| S119 | Dangling detail items | A + `HIDD_DANGLING_ITEMS.htm` | 2025 |
+| S120 | Balloons overview | A + `c_balloons_overview.htm` | 2025 |
 | D1 | DXF Reference (Autodesk, AutoCAD 2012 edition) | `https://images.autodesk.com/adsk/files/autocad_2012_pdf_dxf-reference_enu.pdf` | AutoCAD 2012 |
 
 Numbers missing from the table are pages that were read but added nothing used here.
@@ -212,15 +234,17 @@ Numbers missing from the table are pages that were read but added nothing used h
   the title block and the configuration shown (see below). Version 1 files open, with no
   dimensions, the standard title block and the part's saved configuration; a build that
   only knows version 1 refuses a version 2 file instead of dropping its dimensions.
-  Version 3 (third slice) adds section and detail views and hole callouts, and version 4
-  (#204) adds fillet, chamfer and revolve model dimensions, for the same reason.
+  Version 3 (third slice) adds section and detail views and hole callouts, version 4
+  (#204) adds fillet, chamfer and revolve model dimensions, and version 5 (#210) adds the
+  BOM table and balloons, for the same reason.
 - **Decision.** A drawing holds no geometry of its own in this slice: views are projected
   again whenever the drawing is opened. Keeping projected geometry in the file, so a drawing
   can be shown and printed without its part, is left for later (see "Unknown or not
   covered").
 - **Decision.** "New Drawing" makes a drawing of the open part, which must have been saved;
   AnvilCAD says so in plain words otherwise. A new drawing is named `Drawing1` until it is
-  saved. Drawings of assemblies are not in this slice and the command says so.
+  saved. Drawings of assemblies came in the fourth slice (see "Assembly drawings, BOM
+  tables and balloons").
 
 ## Sheets
 
@@ -800,26 +824,132 @@ Numbers missing from the table are pages that were read but added nothing used h
   PDF and DXF. Clicking a single hole, callouts on holes made by cuts, section and detail
   views, and tolerances are later work.
 
-## Assembly drawings, BOM tables and balloons (not yet built, #210)
+## Assembly drawings, BOM tables and balloons
 
 - **Observed.** A bill of materials can be inserted into the drawing of an assembly; it
   updates when components are added, deleted or replaced or their properties change
   (with automatic update on); rows combine when every field but the item number is the
   same; the part number column cannot be deleted (S106). The table has a stationary
   corner and an anchor; BOM types are top-level only, parts only and indented (S106).
+- **Observed.** The stationary corner decides which way the table grows: with the bottom
+  right corner stationary, new columns extend to the left and new rows above the anchor
+  point (S106). The help's own example tables head their columns `ITEM NO.`, `PART
+  NUMBER` and `QTY.` (S106). A BOM can be inserted by clicking a view to give the model;
+  if it is not attached to the anchor point, the user clicks where it goes (S114).
 - **Observed.** Balloons label components with their item numbers in the BOM; a balloon is
   attached by clicking a component in a view of the assembly and placing it; styles
-  include circular, and sizes are fitted to the number of characters (S103, S104). Auto
-  balloons put balloons in views without duplicates, numbered in assembly order or
-  sequentially, with layouts (square, circular, top, bottom, left, right) and an option to
-  balloon one instance only of repeated components (S105).
-- **Decision (for the next slice).** A drawing of an `.anvasm` shows the placed exact
-  bodies of every component. A BOM table, fed by AnvilCAD's existing bill of materials
-  (`anvil-model` `Assembly::bill_of_materials`: item, part number, description,
-  quantity), sits above the title block with its stationary corner at the lower right.
-  Auto Balloons puts one circular balloon per BOM row, numbered with the row's item, in the
-  first view where one of its components has a visible line, with a leader ending in a dot
-  on that line. This waits on subassemblies (#93), which changes the bill of materials.
+  include circular, and sizes are fitted to the number of characters (S103, S104).
+  Circular is the default style, and a balloon's size can be a number of characters or a
+  tight fit (S111, S116). Auto balloons put balloons in views without duplicates, numbered
+  in assembly order or sequentially, with layouts (square, circular, top, bottom, left,
+  right) and an option to balloon one instance only of repeated components (S105).
+- **Observed.** A drawing does not need a BOM for balloons: without one, a balloon shows
+  the item number a BOM would give the component (S120). Auto balloons are placed outside
+  the view's border with leaders that do not cross, and can then be dragged singly or as
+  a group (S112). Running Auto Balloon again on a view that has balloons can replace them
+  or renumber them (S113). A balloon can be reattached to another component in the same
+  view (S117). Balloons are suppressed with the components they label (S120), and
+  annotations that lose what they attach to are kept as dangling items, to delete or
+  reattach (S119). The leader may be straight, bent or a spline and attaches to a face or
+  an edge (S105, S111).
+- **Unknown.** The default balloon size, text height and leader end (arrow or dot) for
+  each standard, the table's default fonts, row heights and column widths, and the
+  default layout of auto balloons (S111 and S115 name the settings but not their factory
+  values; pictures were not available).
+- **Decision.** "New Drawing" in an assembly makes a drawing of the assembly file, which
+  must have been saved, with the standard views and an isometric. The drawing's model
+  can be a part or an assembly; Change Part accepts either. The views show the exact
+  bodies of every part placed at any depth, where the assembly places them; hidden
+  components are left out, as in the assembly window. A component whose file cannot be
+  read is left out of the views, and the left pane says which. Model dimensions, hole
+  callouts and the model's configuration apply to parts only: for an assembly the
+  commands say so, and reference dimensions, section and detail views work as for parts.
+  A component without exact geometry stops the views with the same message a part gets.
+- **Decision.** The views follow every file they are made from: the assembly, each
+  subassembly and each part. Saving any of them updates the drawing, as saving the part
+  does for a part drawing.
+- **Decision.** The title block of an assembly drawing is filled from the assembly's custom
+  properties; `FileName` is the assembly's file name, and `Configuration` and `Material`
+  are empty (assemblies have neither).
+- **Decision.** Section views of assemblies hatch each part with its own material's
+  pattern, and alternate the angle between bodies (45, then 135 degrees) in the order the
+  assembly places them, so neighbouring components are told apart (S82's alternation).
+  The pieces a cutting line makes of one body keep that body's angle.
+
+### The BOM table
+
+- **Decision.** The BOM table is a choice of the drawing (BOM Table turns it on and off),
+  shown only for an assembly. Its rows are AnvilCAD's bill of materials of the assembly,
+  the same one the assembly's Bill of Materials pane shows and exports as CSV
+  (`anvil-model` `Assembly::bom`): one row per file and configuration, in the order they
+  were first inserted, combined with their quantity, in one of the three views top-level,
+  parts only or indented (top-level for a new table). It is worked out again every time
+  the views update, so it follows components added, removed or replaced, and property
+  changes saved in their files. A row whose file cannot be read keeps its place, with the
+  file name as its part number, as the BOM pane does.
+- **Decision (layout).** The table is as wide as the title block (180 mm, or the frame
+  when that is narrower) and sits on it, its bottom right corner (the stationary corner)
+  at the block's top right; with no title block it sits on the frame's bottom right
+  corner. Rows grow upward from there, so the header is on top. Four columns, left to
+  right: `ITEM NO.` 18 mm, `PART NUMBER` 52 mm, `DESCRIPTION` 94 mm and `QTY.` 16 mm
+  (scaled down together when the table is narrower). The header row is 8 mm high with
+  2.5 mm text; each item row is 7 mm with 3.5 mm text. The item number and quantity are
+  centred; the part number and description start 1.5 mm in, and an indented row's part
+  number starts 2 mm further in per level. Text that does not fit its cell is made
+  smaller, down to 2 mm, then shortened with "...", as in the title block. The outline is
+  drawn with the thick pen (0.5 mm), the grid with the thin one (0.25 mm). The views are
+  placed above the table.
+- **Decision.** The table goes to PDF and DXF as lines and text on a layer of its own,
+  `BOM`.
+
+### Balloons
+
+- **Decision.** A balloon labels one component instance, by its path of component ids
+  from the top assembly, in one view. Its number is the item number of the BOM row that
+  lists that instance, looked up every time the drawing is laid out, from the table's
+  view of the BOM or, with no table, the top-level view (S120). An instance inside a
+  subassembly that the shown BOM lists only as the subassembly takes the subassembly's
+  row. Numbers therefore follow the table when components are added or removed, with no
+  renumbering step.
+- **Decision.** Auto Balloons puts one balloon on every BOM row that has none, on the
+  first instance of the row that has a visible line in a view: the selected front, top,
+  side or isometric view first, then those views in their order. An indented subassembly
+  row whose parts are listed below it gets no balloon; its parts do. Rows already
+  ballooned keep their balloons (S105's "without duplicates"), so after components are
+  added, Auto Balloons again balloons only the new rows. Balloons are not put on section
+  or detail views in this slice.
+- **Decision (shape).** A balloon is a thin (0.25 mm) circle round its number in 5 mm text. The
+  circle's radius is half the width of the wider of the number and `00`, plus 1.5 mm, so
+  numbers up to two digits get the same size of circle (5.37 mm for Helvetica). A thin
+  leader runs from the circle, toward its centre, to the attachment point, which is
+  marked with a filled dot 1.5 mm across, as this specification chose before the slice
+  was built. The number is larger than dimension text (3.5 mm) so items stand out from
+  sizes. Other styles, sizes and leader ends are later work.
+- **Decision (attachment).** The leader ends at the middle of the longest visible line
+  of the balloon's component in the view, measured on the sheet; of lines equally long
+  (to a micrometre), the one whose middle is highest, then leftmost. It is found again
+  each time the views update, so it follows the component when the assembly changes.
+- **Decision (placement).** A balloon not yet moved by hand is placed outside the view's
+  box, on the side nearest its attachment point, with its circle 3 mm clear of the box.
+  Along that side it starts level with its attachment point (clamped to the side's
+  length); balloons on one side that would come closer than 2 mm to each other are
+  pushed apart along the side, away from its start, keeping the order of their
+  attachment points so their leaders do not cross one another as they leave the side
+  (S112). Dragging a balloon moves it like a dimension's value; from then on
+  it keeps its place relative to the view, in model millimetres on the view's plane,
+  like a callout's text. Placement is worked out from the views alone, so the same
+  drawing always gives the same sheet.
+- **Decision (dangling balloons).** A balloon whose component is gone from the assembly,
+  hidden, no longer seen in its view, or not in the BOM as shown is kept in the drawing
+  but not drawn, is counted in the left pane as not attached, and is left out of PDF and
+  DXF, like a model dimension whose feature is gone (S119). It comes back if the
+  component does. Delete removes it.
+- **Decision.** A balloon is selected and deleted like a dimension, and its number
+  cannot be typed: it always comes from the bill of materials, so a balloon and the table
+  never disagree. Balloons go to DXF on a layer of their own, `BALLOONS`.
+- **Decision (file).** The drawing format moves to version 5, which adds the BOM table
+  setting and the balloons; a build that only knows version 4 refuses a version 5 file
+  instead of dropping them.
 
 ## Unknown or not covered
 
@@ -843,7 +973,12 @@ Numbers missing from the table are pages that were read but added nothing used h
 8. Section line arrow shapes, label wording and placement defaults (S83, S88); hatch
    patterns per material (S87); the detail scale factor and outline defaults (S92, S93);
    the hole callout format file's default text (S99).
-9. Later slices: assembly drawings with BOM tables and balloons; auxiliary, aligned,
+9. Balloon and BOM defaults: balloon size, text height and leader end per standard, the
+   table's fonts, row heights and column widths, and the default auto balloon layout
+   (S111, S115).
+10. Later slices: balloons on section and detail views, other balloon styles, stacked
+   balloons, reattaching a balloon by hand, moving the BOM table, more BOM columns
+   (custom properties, configuration) and renumbering; auxiliary, aligned,
    partial and broken views and arc offsets; callouts on cut holes; model dimensions of
    other features (pattern counts and spacings, which S61 inserts as "Instance/Revolution
    Counts"; Hole feature sizes, now shown by hole callouts; the angles of a revolve in two
@@ -852,5 +987,5 @@ Numbers missing from the table are pages that were read but added nothing used h
    dimensions; dragging a dimension to another view; dimension options (parentheses,
    precision, text height); "scale output 1:1" in DXF; title-block templates saved apart
    from a drawing; annotations; several sheets, portrait and custom sizes, moving views by
-   hand, shaded views, assemblies, and keeping projected geometry in the drawing so it opens
+   hand, shaded views, and keeping projected geometry in the drawing so it opens
    without its part.

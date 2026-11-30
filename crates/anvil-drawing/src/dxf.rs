@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 const CURVE_TOL: f64 = 0.01;
 
 /// The layers a sheet is written on, with their linetypes.
-pub const LAYERS: [(&str, &str); 10] = [
+pub const LAYERS: [(&str, &str); 12] = [
     ("VISIBLE", "CONTINUOUS"),
     ("HIDDEN", "DASHED"),
     ("THIN", "CONTINUOUS"),
@@ -30,6 +30,8 @@ pub const LAYERS: [(&str, &str); 10] = [
     ("CUTTING_LINE", "CHAIN"),
     ("CUTTING_LINE_ENDS", "CONTINUOUS"),
     ("LABELS", "CONTINUOUS"),
+    ("BOM", "CONTINUOUS"),
+    ("BALLOONS", "CONTINUOUS"),
 ];
 
 /// The layer a pen's lines go on.
@@ -44,6 +46,8 @@ pub fn layer(pen: Pen) -> &'static str {
         Pen::Hatch => "HATCH",
         Pen::Chain => "CUTTING_LINE",
         Pen::CutEnds => "CUTTING_LINE_ENDS",
+        Pen::TableBorder | Pen::TableGrid => "BOM",
+        Pen::Balloon => "BALLOONS",
     }
 }
 
@@ -302,6 +306,20 @@ pub fn write_dxf(pic: &SheetPicture) -> String {
         for n in &c.text {
             text(&mut o, l, n);
         }
+    }
+    for n in &pic.table {
+        text(&mut o, "BOM", n);
+    }
+    for b in &pic.balloons {
+        let l = layer(Pen::Balloon);
+        path(&mut o, l, &b.circle);
+        if let Some(p) = &b.leader {
+            path(&mut o, l, p);
+        }
+        for t in &b.dot {
+            solid(&mut o, l, t);
+        }
+        text(&mut o, l, &b.text);
     }
     o.pair(0, "ENDSEC");
     o.pair(0, "EOF");
