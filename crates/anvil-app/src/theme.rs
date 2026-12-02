@@ -316,6 +316,12 @@ pub enum Icon {
     Dome,
     Loft,
     Rib,
+    /// A base flange: a flat plate of sheet.
+    BaseFlange,
+    /// A flange: a sheet bent up through a round.
+    Flange,
+    /// A hem: a sheet folded back over itself.
+    Hem,
     Bodies,
     Section,
     Convert,
@@ -595,6 +601,29 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, ink: Color32,
             // A thin web standing between two walls.
             path(&[(1.5, 2.0), (1.5, 14.0), (14.5, 14.0), (14.5, 2.0)], ln);
             poly(&[(1.5, 6.5), (14.5, 6.5), (14.5, 8.5), (1.5, 8.5)], tint, hi);
+        }
+        Icon::BaseFlange => {
+            // A plate seen from above and in front, its thickness below.
+            poly(&[(1.5, 7.5), (8.0, 4.0), (14.5, 7.5), (8.0, 11.0)], tint, ln);
+            path(&[(1.5, 7.5), (1.5, 10.0), (8.0, 13.5), (14.5, 10.0), (14.5, 7.5)], ln);
+            line((8.0, 11.0), (8.0, 13.5), hi);
+        }
+        Icon::Flange => {
+            // A sheet in section, bent up through a quarter round.
+            path(&[(1.5, 12.0), (1.5, 14.5), (8.5, 14.5)], ln);
+            path(&[(1.5, 12.0), (8.5, 12.0)], ln);
+            arc((8.5, 8.5), 6.0, 270.0, 360.0, hi);
+            arc((8.5, 8.5), 3.5, 270.0, 360.0, hi);
+            path(&[(14.5, 8.5), (14.5, 1.5), (12.0, 1.5), (12.0, 8.5)], ln);
+        }
+        Icon::Hem => {
+            // A sheet in section, its end folded back over itself.
+            path(&[(1.5, 14.0), (10.0, 14.0)], ln);
+            arc((10.0, 10.5), 3.5, -90.0, 90.0, hi);
+            path(&[(10.0, 7.0), (3.5, 7.0)], ln);
+            path(&[(1.5, 11.5), (10.0, 11.5)], ln);
+            arc((10.0, 10.5), 1.0, -90.0, 90.0, hi);
+            path(&[(10.0, 9.5), (3.5, 9.5), (3.5, 7.0)], ln);
         }
         Icon::Bodies => {
             // Two overlapping blocks.

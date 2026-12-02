@@ -128,11 +128,11 @@ Built-in commands, by the names the toolbar and menus use: New, New Assembly, In
 Component, Mate, Make Flexible, Make Rigid, Interference, Bill of Materials, Export Bill of Materials, New Drawing, Update Views, Change Part, Model Dimensions,
 Reference Dimension, Hole Callouts, BOM Table, Auto Balloons, Detail View, Export PDF, Export DXF, Open, Save, Save As, Save as Part Template, Export, Open Sample Part, Undo, Redo, Rebuild, Delete, Extruded Boss/Base,
 Revolved Boss/Base, Extruded Cut, Revolved Cut, Linear Pattern, Circular Pattern, Mirror,
-Fillet, Chamfer, Shell, Hole, Sweep, Loft, Draft, Dome, Rib, Combine, Move/Copy Bodies,
+Fillet, Chamfer, Shell, Hole, Sweep, Loft, Draft, Dome, Rib, Base Flange, Flange, Hem, Combine, Move/Copy Bodies,
 Delete/Keep Bodies, Split, Scale, Plane, Axis, Point, Coordinate System, Sketch, Exit Sketch,
 Convert Entities, Front, Back, Left, Right, Top, Bottom, Isometric, Normal To, Zoom to Fit,
-Shaded with edges, Dark Theme, Light Theme, Toggle Theme, Features Tab, Sketch Tab, Evaluate
-Tab, Mass Properties, Check Design (DFM), Measure, Section View, Equations, Custom Properties,
+Shaded with edges, Dark Theme, Light Theme, Toggle Theme, Features Tab, Sketch Tab, Sheet
+Metal Tab, Evaluate Tab, Mass Properties, Check Design (DFM), Measure, Section View, Equations, Custom Properties,
 Configuration Table, Command Palette, Run Script..., Reload Config and Edit Config. Names are
 not case-sensitive. While a drawing is open, only the commands that apply to it run (New, New
 Assembly, New Drawing, Open, Save, Save As, Update Views, Change Part, Model Dimensions,

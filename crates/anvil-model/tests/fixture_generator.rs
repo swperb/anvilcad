@@ -24,6 +24,8 @@
 //!   needs `Assembly::set_flexible` and `MateRef::at`.
 //! - Limit, width and mechanical mates came with assembly format 3; for older builds,
 //!   drop the `mechanical.anvasm` block, which needs them and `Assembly::add_width_mate`.
+//! - `sheet_metal()` uses the sheet-metal features (#91); leave out `sheet-metal.anvprt`
+//!   for builds before them. `generate_sheet_metal_fixture` writes that part alone.
 //!
 //! `rerecord_expected_values` measures committed fixtures again with this build, for a
 //! change that is meant to move rebuilt geometry; the files themselves never change.
@@ -489,6 +491,45 @@ fn template() -> Document {
     doc
 }
 
+/// A sheet-metal part: a plate base flange in 1.5 mm 5052 aluminium, a square flange on
+/// one end and a closed hem on the other.
+fn sheet_metal() -> Document {
+    let mut doc = Document::new();
+    doc.custom_properties[0].value = "Fixture: sheet metal".into();
+    doc.material = material("5052-H32 Aluminum");
+    doc.sheet_metal = Some(SheetMetal { thickness: val(1.5), bend_radius: val(2.0), k_factor: val(0.44) });
+    let sk = sketch(&mut doc, PlaneRef::Top, |s| {
+        s.add_rectangle(v2(0.0, 0.0), v2(80.0, 40.0));
+    });
+    doc.add_feature(FeatureKind::BaseFlange(BaseFlangeFeature::new(sk)));
+    let st = doc.rebuild();
+    // The plate's two top edges across its ends, at x = 0 and x = 80, y = 1.5.
+    let edge_at_x = |x: f64| {
+        st.body
+            .model_edges()
+            .iter()
+            .find(|e| {
+                let m = (e.seg[0] + e.seg[1]) * 0.5;
+                (m.x - x).abs() < 1e-6 && (m.y - 1.5).abs() < 1e-6
+            })
+            .map(|e| e.faces)
+            .unwrap()
+    };
+    let (far, near) = (edge_at_x(80.0), edge_at_x(0.0));
+    doc.add_feature(FeatureKind::Flange(FlangeFeature {
+        edge: Some(far),
+        length: val(25.0),
+        ..Default::default()
+    }));
+    doc.add_feature(FeatureKind::Hem(HemFeature {
+        edge: Some(near),
+        kind: HemKind::Closed,
+        length: val(8.0),
+        ..Default::default()
+    }));
+    doc
+}
+
 /// Rebuilds a part, refusing one that does not rebuild cleanly.
 fn checked(mut doc: Document, name: &str) -> Document {
     for c in doc.configurations.clone() {
@@ -575,6 +616,20 @@ fn save_part(dir: &Path, file: &str, doc: Document, build: &str) {
     write_expected(&path, &part_expected(&path, build, build));
 }
 
+/// Writes `sheet-metal.anvprt` alone, for the build that added the sheet-metal features.
+#[test]
+#[ignore = "writes fixture files; run on purpose with ANVIL_FIXTURE_DIR and ANVIL_FIXTURE_BUILD set"]
+fn generate_sheet_metal_fixture() {
+    let (Ok(dir), Ok(build)) = (std::env::var("ANVIL_FIXTURE_DIR"), std::env::var("ANVIL_FIXTURE_BUILD"))
+    else {
+        eprintln!("set ANVIL_FIXTURE_DIR and ANVIL_FIXTURE_BUILD to write fixtures");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    save_part(&dir, "sheet-metal.anvprt", sheet_metal(), &build);
+}
+
 #[test]
 #[ignore = "writes fixture files; run on purpose with ANVIL_FIXTURE_DIR and ANVIL_FIXTURE_BUILD set"]
 fn generate_fixtures() {
@@ -596,6 +651,7 @@ fn generate_fixtures() {
     let (plate, plate_base) = configured();
     save_part(&dir, "configured.anvprt", plate, &build);
     save_part(&dir, "template.anvprtdot", template(), &build);
+    save_part(&dir, "sheet-metal.anvprt", sheet_metal(), &build);
 
     // An assembly of three of the parts above, one of them in a named configuration.
     let mut asm = Assembly::new();

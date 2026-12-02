@@ -756,8 +756,19 @@ fn sheet_metal(part: &Part, material: Option<&Material>, report: &mut DfmReport)
     let mut sorted: Vec<(f64, f64)> = samples.iter().map(|s| (s.thickness, s.area)).collect();
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
     let total: f64 = sorted.iter().map(|s| s.1).sum();
-    let t = weighted_median(sorted.clone());
-    let off: Vec<&Sample> = samples.iter().filter(|s| (s.thickness - t).abs() > 0.03 * t).collect();
+    let mut t = weighted_median(sorted.clone());
+    // Where closed hems cover most of the part, most of it reads two sheets thick; the
+    // sheet is the thinner reading when a real share of the part has it.
+    let single: f64 = sorted.iter().filter(|s| (s.0 - 0.5 * t).abs() <= 0.015 * t).map(|s| s.1).sum();
+    if single > 0.05 * total {
+        t *= 0.5;
+    }
+    // A closed hem lies flat on the sheet, so under it the part is exactly two sheets
+    // thick (`docs/re/sheet-metal.md`, "Check Design"); that is not a change of thickness.
+    let off: Vec<&Sample> = samples
+        .iter()
+        .filter(|s| (s.thickness - t).abs() > 0.03 * t && (s.thickness - 2.0 * t).abs() > 0.03 * t)
+        .collect();
     let off_area: f64 = off.iter().map(|s| s.area).sum();
     if off_area > 0.15 * total {
         let mut faces: Vec<FaceId> = off.iter().flat_map(|s| [s.face, s.hit]).collect();
