@@ -899,6 +899,10 @@ enum LimitRows {
     /// pressing against it), so its row is the measurement less that bound; otherwise
     /// left out. For the motions a drag may take.
     Held(Vec<bool>),
+    /// As `Held` for the limits held at a bound, and as `Excess` for the others. For
+    /// putting the mates right after a drag step: a held limit goes exactly to its bound
+    /// rather than staying wherever inside the bound's tolerance the step left it.
+    Pressed(Vec<bool>),
 }
 
 /// The angle (radians) from `zero` to `now`, turning about `axis`, both taken square to
@@ -1388,10 +1392,12 @@ impl Group {
                 match &self.limits {
                     LimitRows::Excess => out.push(excess(d, min, max)),
                     LimitRows::Free => {}
-                    LimitRows::Held(held) => {
+                    LimitRows::Held(held) | LimitRows::Pressed(held) => {
                         if held.get(k).copied().unwrap_or(false) {
                             let bound = if (d - min).abs() <= (d - max).abs() { min } else { max };
                             out.push(d - bound);
+                        } else if matches!(self.limits, LimitRows::Pressed(_)) {
+                            out.push(excess(d, min, max));
                         }
                     }
                 }
@@ -1740,7 +1746,26 @@ impl Drag {
                 break;
             }
         }
+        self.settle_on_held_limits();
         &self.placements
+    }
+
+    /// Puts every limit the drag is pressing against exactly on its bound. A step that
+    /// crosses a bound is corrected back only to somewhere just inside it (the excess row
+    /// is zero all through the range), and once a limit is within a tolerance of its bound
+    /// it is held where it is. Without this the drag would stop anywhere in that
+    /// tolerance, depending on which pointer positions the worker happened to solve.
+    fn settle_on_held_limits(&mut self) {
+        if !self.held.iter().any(|&h| h) {
+            return;
+        }
+        let mut settled = self.placements.clone();
+        self.group.with_limits(LimitRows::Pressed(self.held.clone())).correct(&mut settled);
+        let tol = LINEAR_TOLERANCE.max(self.group.scale * ANGULAR_TOLERANCE);
+        if self.group.mate_residuals(&settled).iter().all(|&r| r <= tol) {
+            self.placements = settled;
+            self.group.rebase(&self.placements);
+        }
     }
 
     /// A step toward the goal that does not push any limit past its bound: limits at a
