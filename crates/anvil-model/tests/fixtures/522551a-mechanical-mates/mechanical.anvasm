@@ -1,0 +1,300 @@
+{
+  "format": "anvil-assembly",
+  "format_version": 3,
+  "custom_properties": [
+    {
+      "name": "Description",
+      "kind": "Text",
+      "value": "Fixture: limit, width and mechanical mates"
+    },
+    {
+      "name": "PartNo",
+      "kind": "Text",
+      "value": ""
+    },
+    {
+      "name": "Revision",
+      "kind": "Text",
+      "value": ""
+    },
+    {
+      "name": "DrawnBy",
+      "kind": "Text",
+      "value": ""
+    }
+  ],
+  "components": [
+    {
+      "id": 1,
+      "name": "prismatic<1>",
+      "path": "prismatic.anvprt",
+      "placement": {
+        "origin": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "x": {
+          "x": 1.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "y": {
+          "x": 0.0,
+          "y": 1.0,
+          "z": 0.0
+        },
+        "z": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 1.0
+        }
+      },
+      "fixed": true,
+      "hidden": false
+    },
+    {
+      "id": 2,
+      "name": "turned<1>",
+      "path": "turned.anvprt",
+      "placement": {
+        "origin": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 60.0
+        },
+        "x": {
+          "x": 1.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "y": {
+          "x": 0.0,
+          "y": 1.0,
+          "z": 0.0
+        },
+        "z": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 1.0
+        }
+      },
+      "fixed": true,
+      "hidden": false
+    },
+    {
+      "id": 3,
+      "name": "turned<2>",
+      "path": "turned.anvprt",
+      "placement": {
+        "origin": {
+          "x": 0.0,
+          "y": 50.0,
+          "z": 60.0
+        },
+        "x": {
+          "x": 1.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "y": {
+          "x": 0.0,
+          "y": 1.0,
+          "z": 0.0
+        },
+        "z": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 1.0
+        }
+      },
+      "fixed": false,
+      "hidden": false
+    },
+    {
+      "id": 4,
+      "name": "turned<3>",
+      "path": "turned.anvprt",
+      "placement": {
+        "origin": {
+          "x": 100.0,
+          "y": 0.0,
+          "z": 6.0
+        },
+        "x": {
+          "x": 1.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "y": {
+          "x": 0.0,
+          "y": 1.0,
+          "z": 0.0
+        },
+        "z": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 1.0
+        }
+      },
+      "fixed": false,
+      "hidden": false
+    }
+  ],
+  "mates": [
+    {
+      "id": 5,
+      "name": "Screw1",
+      "kind": {
+        "Screw": {
+          "pitch": 2.0,
+          "reverse": false
+        }
+      },
+      "alignment": "Aligned",
+      "a": {
+        "component": 2,
+        "entity": {
+          "Axis": 3
+        }
+      },
+      "b": {
+        "component": 3,
+        "entity": {
+          "Axis": 3
+        }
+      },
+      "suppressed": false
+    },
+    {
+      "id": 6,
+      "name": "LimitDistance1",
+      "kind": {
+        "LimitDistance": {
+          "min": 40.0,
+          "max": 60.0,
+          "flip": false
+        }
+      },
+      "alignment": "Aligned",
+      "a": {
+        "component": 2,
+        "entity": {
+          "Plane": "Top"
+        }
+      },
+      "b": {
+        "component": 3,
+        "entity": {
+          "Plane": "Top"
+        }
+      },
+      "suppressed": false
+    },
+    {
+      "id": 7,
+      "name": "LimitAngle1",
+      "kind": {
+        "LimitAngle": {
+          "min": 0.0,
+          "max": 90.0
+        }
+      },
+      "alignment": "Aligned",
+      "a": {
+        "component": 2,
+        "entity": {
+          "Plane": "Front"
+        }
+      },
+      "b": {
+        "component": 3,
+        "entity": {
+          "Plane": "Front"
+        }
+      },
+      "suppressed": false
+    },
+    {
+      "id": 8,
+      "name": "Width1",
+      "kind": "Width",
+      "alignment": "Closest",
+      "a": {
+        "component": 1,
+        "entity": {
+          "Face": {
+            "feature": 2,
+            "index": 0
+          }
+        }
+      },
+      "b": {
+        "component": 4,
+        "entity": {
+          "Axis": 3
+        }
+      },
+      "a2": {
+        "component": 1,
+        "entity": {
+          "Face": {
+            "feature": 2,
+            "index": 1
+          }
+        }
+      },
+      "suppressed": false
+    },
+    {
+      "id": 9,
+      "name": "Gear1",
+      "kind": {
+        "Gear": {
+          "a": 30.0,
+          "b": 30.0,
+          "reverse": false
+        }
+      },
+      "alignment": "Closest",
+      "a": {
+        "component": 2,
+        "entity": {
+          "Axis": 3
+        }
+      },
+      "b": {
+        "component": 4,
+        "entity": {
+          "Axis": 3
+        }
+      },
+      "suppressed": false
+    },
+    {
+      "id": 10,
+      "name": "RackAndPinion1",
+      "kind": {
+        "RackPinion": {
+          "travel": 50.0,
+          "reverse": true
+        }
+      },
+      "alignment": "Closest",
+      "a": {
+        "component": 4,
+        "entity": {
+          "Axis": 3
+        }
+      },
+      "b": {
+        "component": 3,
+        "entity": {
+          "Axis": 3
+        }
+      },
+      "suppressed": false
+    }
+  ],
+  "next_id": 11
+}
