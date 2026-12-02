@@ -15,6 +15,7 @@ pub mod equations;
 pub mod exact;
 mod extrude;
 pub mod failure;
+pub mod fastener_boss;
 pub mod hole;
 pub mod interference;
 pub mod kernel;
@@ -41,6 +42,7 @@ pub use bodies::{
 pub use config::{ConfigError, ConfigParam, ConfigValue, Configuration, ConfiguredParam, DimSlot};
 pub use document::*;
 pub use failure::{Cause, FeatureError};
+pub use fastener_boss::{BossEnd, BossSize, FastenerBossFeature, Fastening};
 pub use hole::{HoleEnd, HoleFeature, HoleKind, HoleSize, Sink};
 pub use loft::LoftFeature;
 pub use material::{Material, MaterialClass};

@@ -22,6 +22,8 @@
 //! - `MateRef` gained `inner` with subassemblies (assembly format 2); for older builds,
 //!   drop `inner: Vec::new(),` from its literals and the `nested.anvasm` block, which
 //!   needs `Assembly::set_flexible` and `MateRef::at`.
+//! - `FeatureKind::FastenerBoss` (Fastener Boss, #65); for older builds, drop
+//!   `fastened.anvprt`.
 //!
 //! `rerecord_expected_values` measures committed fixtures again with this build, for a
 //! change that is meant to move rebuilt geometry; the files themselves never change.
@@ -341,6 +343,52 @@ fn swept() -> Document {
     doc
 }
 
+/// An open box with screw and heat-set insert bosses on its inside floor: FastenerBoss,
+/// up to the rim less a gap, and to a height with draft.
+fn fastened() -> Document {
+    let mut doc = Document::new();
+    doc.custom_properties[0].value = "Fixture: fastener bosses in a shelled box".into();
+    let s = sketch(&mut doc, PlaneRef::Front, |s| {
+        s.add_rectangle(v2(0.0, 0.0), v2(100.0, 60.0));
+    });
+    let tray = boss(&mut doc, s, 30.0);
+    doc.add_feature(FeatureKind::Shell(ShellFeature { remove: vec![end_cap(tray)], thickness: val(2.5) }));
+    let floor = doc.add_feature(FeatureKind::Plane(PlaneFeature {
+        base: PlaneRef::Front,
+        offset: val(2.5),
+        ..Default::default()
+    }));
+    let rim = doc.add_feature(FeatureKind::Plane(PlaneFeature {
+        base: PlaneRef::Front,
+        offset: val(30.0),
+        ..Default::default()
+    }));
+
+    // Four M3 insert bosses at the corners, up to the rim less 0.5.
+    let corners = sketch(&mut doc, PlaneRef::Feature(floor), |s| {
+        for (x, y) in [(10.0, 10.0), (90.0, 10.0), (10.0, 50.0), (90.0, 50.0)] {
+            s.add_point(v2(x, y));
+        }
+    });
+    let mut inserts =
+        FastenerBossFeature::sized(corners, Fastening::Insert, hole::Standard::IsoMetric, "M3").unwrap();
+    inserts.end = BossEnd::UpToFace;
+    inserts.target = Some(PlaneRef::Feature(rim));
+    inserts.gap = val(0.5);
+    doc.add_feature(FeatureKind::FastenerBoss(inserts));
+
+    // One M4 screw boss in the middle, 12 high with 1 degree of draft, its hole to the base.
+    let middle = sketch(&mut doc, PlaneRef::Feature(floor), |s| {
+        s.add_point(v2(50.0, 30.0));
+    });
+    let mut screw =
+        FastenerBossFeature::sized(middle, Fastening::Screw, hole::Standard::IsoMetric, "M4").unwrap();
+    screw.height = val(12.0);
+    screw.draft = val(1.0);
+    doc.add_feature(FeatureKind::FastenerBoss(screw));
+    doc
+}
+
 /// Separate bodies combined, moved, copied, split, deleted and scaled: Combine,
 /// MoveCopy, Split, DeleteBody and Scale.
 fn multibody() -> Document {
@@ -589,6 +637,7 @@ fn generate_fixtures() {
     save_part(&dir, "turned.anvprt", turned(), &build);
     save_part(&dir, "drafted.anvprt", drafted(), &build);
     save_part(&dir, "swept.anvprt", swept(), &build);
+    save_part(&dir, "fastened.anvprt", fastened(), &build);
     save_part(&dir, "multibody.anvprt", multibody(), &build);
     save_part(&dir, "imported.anvprt", imported(), &build);
     let (plate, plate_base) = configured();

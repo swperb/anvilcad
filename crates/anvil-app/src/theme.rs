@@ -316,6 +316,8 @@ pub enum Icon {
     Dome,
     Loft,
     Rib,
+    /// A fastener boss: a drafted post with a hole, standing on a floor.
+    FastenerBoss,
     Bodies,
     Section,
     Convert,
@@ -595,6 +597,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, ink: Color32,
             // A thin web standing between two walls.
             path(&[(1.5, 2.0), (1.5, 14.0), (14.5, 14.0), (14.5, 2.0)], ln);
             poly(&[(1.5, 6.5), (14.5, 6.5), (14.5, 8.5), (1.5, 8.5)], tint, hi);
+        }
+        Icon::FastenerBoss => {
+            // A drafted post in section on a floor, with the hole down its middle.
+            line((1.0, 14.0), (15.0, 14.0), ln);
+            poly(&[(3.5, 14.0), (5.0, 3.0), (6.8, 3.0), (6.8, 14.0)], tint, ln);
+            poly(&[(9.2, 3.0), (11.0, 3.0), (12.5, 14.0), (9.2, 14.0)], tint, ln);
+            path(&[(6.8, 3.0), (6.8, 10.0), (9.2, 10.0), (9.2, 3.0)], hi);
         }
         Icon::Bodies => {
             // Two overlapping blocks.
