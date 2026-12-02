@@ -1,0 +1,373 @@
+{
+  "format": "anvil-part",
+  "format_version": 1,
+  "material": null,
+  "custom_properties": [
+    {
+      "name": "Description",
+      "kind": "Text",
+      "value": "Fixture: lip and groove on the halves of a case"
+    },
+    {
+      "name": "PartNo",
+      "kind": "Text",
+      "value": ""
+    },
+    {
+      "name": "Revision",
+      "kind": "Text",
+      "value": ""
+    },
+    {
+      "name": "DrawnBy",
+      "kind": "Text",
+      "value": ""
+    },
+    {
+      "name": "Finish",
+      "kind": "Text",
+      "value": ""
+    }
+  ],
+  "variables": [
+    {
+      "name": "lip",
+      "expr": "1.2",
+      "comment": ""
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "Sketch1",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": "Front",
+          "sketch": {
+            "points": [
+              {
+                "x": 0.0,
+                "y": 0.0
+              },
+              {
+                "x": 0.0,
+                "y": 0.0
+              },
+              {
+                "x": 80.0,
+                "y": 0.0
+              },
+              {
+                "x": 80.0,
+                "y": 50.0
+              },
+              {
+                "x": 0.0,
+                "y": 50.0
+              }
+            ],
+            "entities": [
+              {
+                "geom": {
+                  "Line": {
+                    "a": 1,
+                    "b": 2
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 2,
+                    "b": 3
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 3,
+                    "b": 4
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 4,
+                    "b": 1
+                  }
+                },
+                "construction": false
+              }
+            ],
+            "constraints": [
+              {
+                "Fix": {
+                  "p": 0,
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              },
+              {
+                "Horizontal": {
+                  "line": 0
+                }
+              },
+              {
+                "Vertical": {
+                  "line": 1
+                }
+              },
+              {
+                "Horizontal": {
+                  "line": 2
+                }
+              },
+              {
+                "Vertical": {
+                  "line": 3
+                }
+              }
+            ]
+          },
+          "driven": []
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Boss-Extrude1",
+      "suppressed": false,
+      "kind": {
+        "Extrude": {
+          "sketch": 1,
+          "end": "Blind",
+          "depth": {
+            "Value": 25.0
+          },
+          "reverse": false,
+          "op": "Boss",
+          "start_flip": false,
+          "flip_side": false,
+          "merge": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Sketch2",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": "Front",
+          "sketch": {
+            "points": [
+              {
+                "x": 0.0,
+                "y": 0.0
+              },
+              {
+                "x": 100.0,
+                "y": 0.0
+              },
+              {
+                "x": 180.0,
+                "y": 0.0
+              },
+              {
+                "x": 180.0,
+                "y": 50.0
+              },
+              {
+                "x": 100.0,
+                "y": 50.0
+              }
+            ],
+            "entities": [
+              {
+                "geom": {
+                  "Line": {
+                    "a": 1,
+                    "b": 2
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 2,
+                    "b": 3
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 3,
+                    "b": 4
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 4,
+                    "b": 1
+                  }
+                },
+                "construction": false
+              }
+            ],
+            "constraints": [
+              {
+                "Fix": {
+                  "p": 0,
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              },
+              {
+                "Horizontal": {
+                  "line": 0
+                }
+              },
+              {
+                "Vertical": {
+                  "line": 1
+                }
+              },
+              {
+                "Horizontal": {
+                  "line": 2
+                }
+              },
+              {
+                "Vertical": {
+                  "line": 3
+                }
+              }
+            ]
+          },
+          "driven": []
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Boss-Extrude2",
+      "suppressed": false,
+      "kind": {
+        "Extrude": {
+          "sketch": 3,
+          "end": "Blind",
+          "depth": {
+            "Value": 10.0
+          },
+          "reverse": false,
+          "op": "Boss",
+          "start_flip": false,
+          "flip_side": false,
+          "merge": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Shell1",
+      "suppressed": false,
+      "kind": {
+        "Shell": {
+          "remove": [
+            {
+              "feature": 2,
+              "index": 1
+            },
+            {
+              "feature": 4,
+              "index": 1
+            }
+          ],
+          "thickness": {
+            "Value": 2.5
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Lip1",
+      "suppressed": false,
+      "kind": {
+        "LipGroove": {
+          "kind": "Lip",
+          "faces": [
+            {
+              "feature": 2,
+              "index": 1
+            }
+          ],
+          "edge": "Inner",
+          "width": {
+            "Expr": "lip"
+          },
+          "height": {
+            "Value": 3.0
+          },
+          "clearance": {
+            "Value": 0.2
+          },
+          "gap": {
+            "Value": 0.2
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Groove1",
+      "suppressed": false,
+      "kind": {
+        "LipGroove": {
+          "kind": "Groove",
+          "faces": [
+            {
+              "feature": 4,
+              "index": 1
+            }
+          ],
+          "edge": "Inner",
+          "width": {
+            "Expr": "lip"
+          },
+          "height": {
+            "Value": 3.0
+          },
+          "clearance": {
+            "Value": 0.15
+          },
+          "gap": {
+            "Value": 0.2
+          }
+        }
+      }
+    }
+  ],
+  "next_id": 8,
+  "rollback": null,
+  "configurations": [
+    {
+      "id": 1,
+      "name": "Default",
+      "suppress_new_features": false
+    }
+  ],
+  "active_configuration": 1
+}

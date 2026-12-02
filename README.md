@@ -118,6 +118,9 @@ macOS the command-line tools are also inside the app, in
 - Fastener Boss: screw and heat-set insert bosses at sketch points, to a height or up to a
   face less a gap, with exact draft on the boss and its hole, sized from the Hole
   feature's fastener table or a published insert table ([spec](docs/re/fastening-features.md))
+- Lip and Groove: a lip or the matching groove along the inner or outer edge of a shelled
+  case's rim, from one set of numbers for both halves, with exact faces
+  ([spec](docs/re/fastening-features.md))
 - Lofts between two profiles (exact ruled faces) or through three or more
 - Multibody parts: Combine (add, subtract, common), Move/Copy, Delete/Keep, Split and Scale,
   and extrusions that leave a separate body ([spec](docs/re/multibody.md))
