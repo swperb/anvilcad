@@ -1,0 +1,27 @@
+{
+  "active_configuration": "Default",
+  "configurations": [
+    {
+      "bbox_max": [
+        80.0,
+        25.0,
+        0.0
+      ],
+      "bbox_min": [
+        0.0,
+        0.0,
+        -40.0
+      ],
+      "bodies": 1,
+      "faces": 16,
+      "name": "Default",
+      "surface_area": 8702.903544314926,
+      "volume": 6580.044859211703
+    }
+  ],
+  "format": "anvil-part",
+  "format_version": 1,
+  "recorded_by": "AnvilCAD 0.2.0: main at d2281a9 with the changes that added the sheet-metal features (#91), fixture_generator.rs generate_sheet_metal_fixture",
+  "resaves_unchanged": true,
+  "saved_by": "AnvilCAD 0.2.0: main at d2281a9 with the changes that added the sheet-metal features (#91), fixture_generator.rs generate_sheet_metal_fixture"
+}
