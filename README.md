@@ -115,6 +115,9 @@ macOS the command-line tools are also inside the app, in
 - Draft (neutral plane, with outer, inner or all-loop propagation), Dome (spherical or
   elliptical) and Rib (parallel or normal to the sketch, open or closed contours)
   ([spec](docs/re/rib-draft-dome.md))
+- Lip and Groove: a lip or the matching groove along the inner or outer edge of a shelled
+  case's rim, from one set of numbers for both halves, with exact faces
+  ([spec](docs/re/fastening-features.md))
 - Lofts between two profiles (exact ruled faces) or through three or more
 - Multibody parts: Combine (add, subtract, common), Move/Copy, Delete/Keep, Split and Scale,
   and extrusions that leave a separate body ([spec](docs/re/multibody.md))

@@ -1280,6 +1280,27 @@ impl AnvilApp {
         self.open_editor(id, before, true);
     }
 
+    /// A lip along a rim, made from the selected flat face (or with no face, to pick them
+    /// in the editor); the editor turns it into a groove. See
+    /// `docs/re/fastening-features.md` ("Lips and grooves").
+    fn cmd_lip_groove(&mut self) {
+        if self.state.body.is_empty() {
+            self.message = Some((
+                "Lip and Groove".into(),
+                "There is no part yet. Make and shell the case first, then put a lip or groove on its rim."
+                    .into(),
+            ));
+            return;
+        }
+        let faces = match self.selection {
+            Selection::Face(f) if self.state.body.planar_face_frame(f).is_some() => vec![f],
+            _ => Vec::new(),
+        };
+        let before = self.doc.clone();
+        let id = self.doc.add_feature(FeatureKind::LipGroove(LipGrooveFeature::new(LipOrGroove::Lip, faces)));
+        self.open_editor(id, before, true);
+    }
+
     fn selected_plane(&self) -> Option<PlaneRef> {
         match self.selection {
             Selection::Plane(p) => Some(p),
@@ -1308,9 +1329,10 @@ impl AnvilApp {
             | FeatureKind::Chamfer(_)
             | FeatureKind::Flange(_)
             | FeatureKind::Hem(_) => Some((*id, PickKind::Edges)),
-            FeatureKind::Shell(_) | FeatureKind::Draft(_) | FeatureKind::Dome(_) => {
-                Some((*id, PickKind::Faces))
-            }
+            FeatureKind::Shell(_)
+            | FeatureKind::Draft(_)
+            | FeatureKind::Dome(_)
+            | FeatureKind::LipGroove(_) => Some((*id, PickKind::Faces)),
             _ => None,
         }
     }
@@ -1760,6 +1782,12 @@ impl AnvilApp {
                     }
                     if theme::command_button(ui, Icon::Rib, "Rib", None).clicked() {
                         self.cmd_rib();
+                    }
+                    // Features that make the halves of a case fit and fasten together.
+                    if command_menu(ui, Icon::LipGroove, "Fastening", &[(Icon::LipGroove, "Lip and Groove")])
+                        == Some(0)
+                    {
+                        self.cmd_lip_groove();
                     }
                     if let Some(i) = command_menu(
                         ui,
@@ -2703,6 +2731,9 @@ impl AnvilApp {
                         ui.label(format!("{} face(s) to draft.", d.faces.len()));
                         ui.weak("Click faces in the graphics area to add or remove them.");
                     }
+                    FeatureKind::LipGroove(l) => {
+                        changed |= lip_groove_editor(ui, l, bufs, &vars);
+                    }
                     FeatureKind::Rib(r) => {
                         ui.label(format!(
                             "Sketch: {}",
@@ -2931,15 +2962,40 @@ impl AnvilApp {
 
     /// Closes the feature's property panel: OK keeps the edit, Cancel restores the model.
     fn finish_editor(&mut self, ok: bool) {
-        if let Some(Editor::Feature { before, is_new, .. }) = self.editor.take() {
+        if let Some(Editor::Feature { id, before, is_new, .. }) = self.editor.take() {
             if !ok {
                 self.doc = *before;
                 if is_new {
                     self.selection = Selection::None;
                 }
+            } else if is_new {
+                self.rename_switched_lip_groove(id);
             }
         }
         self.rebuild();
+    }
+
+    /// A new lip switched to a groove in its editor (or the other way) takes the other
+    /// kind's default name, so the tree does not call a groove "Lip1".
+    fn rename_switched_lip_groove(&mut self, id: u32) {
+        let Some(f) = self.doc.feature(id) else { return };
+        let FeatureKind::LipGroove(_) = &f.kind else { return };
+        let prefix = f.kind.name_prefix();
+        let default = ["Lip", "Groove"].iter().any(|p| {
+            f.name.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !default || f.name.starts_with(prefix) {
+            return;
+        }
+        let taken = |n: &str| self.doc.features.iter().any(|f| f.name == n);
+        let Some(name) =
+            (1..=self.doc.features.len() + 1).map(|i| format!("{prefix}{i}")).find(|n| !taken(n))
+        else {
+            return;
+        };
+        if let Some(f) = self.doc.feature_mut(id) {
+            f.name = name;
+        }
     }
 
     fn sketch_manager(&mut self, ui: &mut egui::Ui) {
@@ -3520,6 +3576,7 @@ impl AnvilApp {
                 (FeatureKind::Shell(sh), _, Some(face)) => toggle_face(&mut sh.remove, face),
                 (FeatureKind::Draft(d), _, Some(face)) => toggle_face(&mut d.faces, face),
                 (FeatureKind::Dome(d), _, Some(face)) => toggle_face(&mut d.faces, face),
+                (FeatureKind::LipGroove(l), _, Some(face)) => toggle_face(&mut l.faces, face),
                 _ => {}
             }
         }
@@ -4759,6 +4816,7 @@ fn kind_name(k: &FeatureKind) -> &'static str {
         FeatureKind::BaseFlange(_) => "BaseFlange",
         FeatureKind::Flange(_) => "Flange",
         FeatureKind::Hem(_) => "Hem",
+        FeatureKind::LipGroove(_) => "LipGroove",
         FeatureKind::MoveCopy(_) => "MoveCopy",
         FeatureKind::DeleteBody(_) => "DeleteBody",
         FeatureKind::Split(_) => "Split",
@@ -4792,12 +4850,54 @@ fn icon(k: &FeatureKind) -> Icon {
         FeatureKind::BaseFlange(_) => Icon::BaseFlange,
         FeatureKind::Flange(_) => Icon::Flange,
         FeatureKind::Hem(_) => Icon::Hem,
+        FeatureKind::LipGroove(_) => Icon::LipGroove,
         FeatureKind::Combine(_)
         | FeatureKind::MoveCopy(_)
         | FeatureKind::DeleteBody(_)
         | FeatureKind::Split(_)
         | FeatureKind::Scale(_) => Icon::Bodies,
     }
+}
+
+/// The lip and groove's property panel: lip or groove, which edge, the lip's size and the
+/// clearances, with both halves' sizes worked out.
+fn lip_groove_editor(
+    ui: &mut egui::Ui,
+    l: &mut LipGrooveFeature,
+    bufs: &mut HashMap<&'static str, String>,
+    vars: &std::collections::BTreeMap<String, f64>,
+) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_label("Make").selected_text(l.kind.label()).show_ui(ui, |ui| {
+        for k in LipOrGroove::ALL {
+            changed |= ui.selectable_value(&mut l.kind, k, k.label()).changed();
+        }
+    });
+    egui::ComboBox::from_label("Along").selected_text(l.edge.label()).show_ui(ui, |ui| {
+        for e in RimEdge::ALL {
+            changed |= ui.selectable_value(&mut l.edge, e, e.label()).changed();
+        }
+    });
+    ui.add_space(4.0);
+    theme::section_label(ui, "Lip");
+    changed |= dim_edit(ui, "Width (mm)", &mut l.width, bufs, "width", vars);
+    changed |= dim_edit(ui, "Height (mm)", &mut l.height, bufs, "height", vars);
+    theme::section_label(ui, "Fit");
+    changed |= dim_edit(ui, "Clearance beside (mm)", &mut l.clearance, bufs, "clearance", vars);
+    changed |= dim_edit(ui, "Gap above (mm)", &mut l.gap, bufs, "gap", vars);
+    if let Ok([w, h, gw, gd]) = l.sizes(vars) {
+        let mm = |x: f64| format!("{}", (x * 1e6).round() / 1e6);
+        ui.weak(format!("Lip {} wide, {} high. Groove {} wide, {} deep.", mm(w), mm(h), mm(gw), mm(gd)));
+    }
+    ui.weak("Give the other half the same numbers, with Make set the other way.");
+    ui.add_space(4.0);
+    ui.label(match l.faces.len() {
+        0 => "No rim face picked.".to_string(),
+        1 => "1 rim face.".to_string(),
+        n => format!("{n} rim faces."),
+    });
+    ui.weak("Click the flat rim faces in the graphics area to add or remove them.");
+    changed
 }
 
 /// A dimension field whose text starts as the dimension's own.
@@ -5741,6 +5841,52 @@ mod ui_tests {
         h.app.finish_editor(true);
         h.step(vec![]);
         ex
+    }
+
+    #[test]
+    fn lip_and_groove_picks_its_rim_edits_and_undoes() {
+        let mut h = Harness::new();
+        let ex = block(&mut h);
+        let rim = FaceId { feature: ex, index: FaceId::END_CAP };
+        h.app
+            .doc
+            .add_feature(FeatureKind::Shell(ShellFeature { remove: vec![rim], thickness: Dim::Value(2.5) }));
+        h.app.rebuild();
+        h.step(vec![]);
+        let shelled = h.app.state.body.mass_properties().volume;
+
+        // With nothing selected the editor opens with no rim, and says so.
+        h.app.selection = Selection::None;
+        h.app.cmd_lip_groove();
+        h.step(vec![]);
+        assert!(matches!(h.app.editor, Some(Editor::Feature { .. })), "the editor opens");
+        let id = h.app.doc.features.last().unwrap().id;
+        assert!(h.app.state.errors.get(&id).is_some_and(|e| e.cause.contains("no rim face is picked")));
+        assert_eq!(h.app.pick_target().map(|(i, _)| i), Some(id), "it picks faces");
+
+        // Clicking the rim picks it; switching to a groove cuts it.
+        h.app.toggle_pick(id, None, Some(rim));
+        if let Some(FeatureKind::LipGroove(l)) = h.app.doc.feature_mut(id).map(|f| &mut f.kind) {
+            assert_eq!(l.faces, vec![rim]);
+            l.kind = LipOrGroove::Groove;
+        }
+        h.app.finish_editor(true);
+        h.step(vec![]);
+        let st = &h.app.state;
+        assert!(st.errors.is_empty(), "{:?}", st.errors);
+        let removed = 2.2 * (37.8 * 37.8 - 35.0 * 35.0);
+        let v = st.body.mass_properties().volume;
+        assert!((shelled - v - removed).abs() < 1e-6 * shelled, "{} vs {removed}", shelled - v);
+        let f = h.app.doc.feature(id).unwrap();
+        assert_eq!(f.name, "Groove1", "a lip switched to a groove is named as one");
+        assert_eq!(kind_name(&f.kind), "LipGroove");
+
+        // Undo takes it away.
+        h.app.undo();
+        h.step(vec![]);
+        assert!(h.app.doc.feature(id).is_none());
+        let v = h.app.state.body.mass_properties().volume;
+        assert!((v - shelled).abs() < 1e-9 * shelled, "{v}");
     }
 
     #[test]

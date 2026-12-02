@@ -470,6 +470,7 @@ impl Document {
             FeatureKind::BaseFlange(b) => self.rebuild_base_flange(id, &b, st)?,
             FeatureKind::Flange(f) => self.rebuild_flange(id, &f, st)?,
             FeatureKind::Hem(h) => self.rebuild_hem(id, &h, st)?,
+            FeatureKind::LipGroove(l) => self.rebuild_lip_groove(id, &l, st)?,
             FeatureKind::MoveCopy(m) => self.rebuild_move_copy(id, &m, st)?,
             FeatureKind::DeleteBody(d) => self.rebuild_delete_body(id, &d, st)?,
             FeatureKind::Split(sp) => self.rebuild_split(id, &sp, st)?,

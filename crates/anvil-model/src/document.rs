@@ -850,6 +850,7 @@ pub enum FeatureKind {
     BaseFlange(crate::sheet_metal::BaseFlangeFeature),
     Flange(crate::sheet_metal::FlangeFeature),
     Hem(crate::sheet_metal::HemFeature),
+    LipGroove(crate::lip_groove::LipGrooveFeature),
 }
 
 impl FeatureKind {
@@ -883,6 +884,8 @@ impl FeatureKind {
             FeatureKind::BaseFlange(_) => "Base Flange",
             FeatureKind::Flange(_) => "Flange",
             FeatureKind::Hem(_) => "Hem",
+            FeatureKind::LipGroove(l) if l.kind == crate::lip_groove::LipOrGroove::Groove => "Groove",
+            FeatureKind::LipGroove(_) => "Lip",
             FeatureKind::MoveCopy(_) => "Body-Move/Copy",
             FeatureKind::DeleteBody(d) if d.keep => "Keep Body",
             FeatureKind::DeleteBody(_) => "Delete Body",
@@ -923,6 +926,7 @@ impl FeatureKind {
             FeatureKind::BaseFlange(b) => vec![b.sketch],
             FeatureKind::Flange(f) => edge_features(f.edge.as_slice()),
             FeatureKind::Hem(h) => edge_features(h.edge.as_slice()),
+            FeatureKind::LipGroove(l) => l.dependencies(),
             FeatureKind::Combine(c) => c.bodies.iter().chain(c.main.iter()).map(|b| b.feature).collect(),
             FeatureKind::MoveCopy(m) => m.bodies.iter().map(|b| b.feature).collect(),
             FeatureKind::DeleteBody(d) => d.bodies.iter().map(|b| b.feature).collect(),
