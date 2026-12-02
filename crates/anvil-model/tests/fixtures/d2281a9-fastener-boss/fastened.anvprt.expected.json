@@ -1,0 +1,27 @@
+{
+  "active_configuration": "Default",
+  "configurations": [
+    {
+      "bbox_max": [
+        100.0,
+        60.0,
+        30.0
+      ],
+      "bbox_min": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "bodies": 1,
+      "faces": 18,
+      "name": "Default",
+      "surface_area": 33189.30879552873,
+      "volume": 41540.26427483324
+    }
+  ],
+  "format": "anvil-part",
+  "format_version": 1,
+  "recorded_by": "d2281a9 with the Fastener Boss change (#65), fixture_generator generate",
+  "resaves_unchanged": true,
+  "saved_by": "d2281a9 with the Fastener Boss change (#65), fixture_generator generate"
+}

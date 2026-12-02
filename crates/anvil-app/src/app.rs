@@ -7,7 +7,7 @@ use crate::sketcher::{self, OverDefine, SkSel, SketchSession, Tool};
 use crate::theme::{self, Icon, Palette, RowLook};
 use anvil_kernel::{EdgeRef, FaceId, Mesh, ModelEdge, Vec2, Vec3};
 use anvil_model::*;
-use anvil_model::{hole, measure};
+use anvil_model::{fastener_boss, hole, measure};
 use eframe::egui::{self, Color32, Key, Modifiers, RichText, Sense, Stroke};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -912,6 +912,7 @@ impl AnvilApp {
                     bufs.insert("thickness", s.thickness.text());
                 }
                 FeatureKind::Hole(h) => bufs = hole_bufs(h),
+                FeatureKind::FastenerBoss(b) => bufs = boss_bufs(b),
                 _ => {}
             }
         }
@@ -1405,6 +1406,48 @@ impl AnvilApp {
         self.open_editor(id, before, true);
     }
 
+    /// Fastener bosses go at the points of a sketch, like holes: the selected (or open)
+    /// sketch, or a new sketch on the selected flat face with one point where it was
+    /// clicked. See `docs/re/fastening-features.md`.
+    fn cmd_fastener_boss(&mut self) {
+        let title = "Fastener Boss";
+        if let Some(sk) = self.target_sketch() {
+            let has_points = self.doc.sketch(sk).is_some_and(|s| !hole::positions(&s.sketch).is_empty());
+            if !has_points {
+                self.message = Some((
+                    title.into(),
+                    "Bosses go at the sketch's points. Add points with the Point tool, then click Fastener Boss."
+                        .into(),
+                ));
+                return;
+            }
+            self.begin_feature(|_, sk| Some(FeatureKind::FastenerBoss(default_boss(sk))));
+            return;
+        }
+        let face = match self.selection {
+            Selection::Face(f) => self.state.body.planar_face_frame(f).map(|fr| (f, fr)),
+            _ => None,
+        };
+        let Some((face, frame)) = face else {
+            self.message = Some((
+                title.into(),
+                "Select the flat face the boss stands on, such as the inside floor of a shell, or a sketch with points, then click Fastener Boss."
+                    .into(),
+            ));
+            return;
+        };
+        let before = self.doc.clone();
+        let mut sf = SketchFeature::new(PlaneRef::Face(face));
+        let at = match self.face_click {
+            Some((f, p)) if f == face => p,
+            _ => face_centroid(&self.state.body, face),
+        };
+        sf.sketch.add_point(frame.to_local(at));
+        let sk = self.doc.add_feature(FeatureKind::Sketch(sf));
+        let id = self.doc.add_feature(FeatureKind::FastenerBoss(default_boss(sk)));
+        self.open_editor(id, before, true);
+    }
+
     fn cmd_plane(&mut self) {
         if let Some(p) = self.selected_plane() {
             self.create_ref_plane(p);
@@ -1760,6 +1803,12 @@ impl AnvilApp {
                     }
                     if theme::command_button(ui, Icon::Rib, "Rib", None).clicked() {
                         self.cmd_rib();
+                    }
+                    if theme::command_button(ui, Icon::FastenerBoss, "Fastener Boss", None)
+                        .on_hover_text("A screw or heat-set insert boss on a face")
+                        .clicked()
+                    {
+                        self.cmd_fastener_boss();
                     }
                     if let Some(i) = command_menu(
                         ui,
@@ -2212,10 +2261,13 @@ impl AnvilApp {
                         .unwrap_or_default(),
                     _ => Vec::new(),
                 };
-                // How many holes the hole feature's sketch places.
+                // How many holes or bosses the feature's sketch places.
                 let hole_points = match self.doc.feature(id).map(|f| &f.kind) {
                     Some(FeatureKind::Hole(h)) => {
                         self.doc.sketch(h.sketch).map_or(0, |s| hole::positions(&s.sketch).len())
+                    }
+                    Some(FeatureKind::FastenerBoss(b)) => {
+                        self.doc.sketch(b.sketch).map_or(0, |s| hole::positions(&s.sketch).len())
                     }
                     _ => 0,
                 };
@@ -2630,6 +2682,10 @@ impl AnvilApp {
                     FeatureKind::Hole(h) => {
                         changed |= hole_editor(ui, h, bufs, &vars, hole_points, &mut edit_positions);
                     }
+                    FeatureKind::FastenerBoss(b) => {
+                        changed |=
+                            boss_editor(ui, b, bufs, &vars, hole_points, &mut edit_positions, sel_plane);
+                    }
                     FeatureKind::Sketch(_) => {}
                     FeatureKind::Mirror(m) => {
                         ui.label(format!("Mirror plane: {}", m.plane.label()));
@@ -2918,6 +2974,7 @@ impl AnvilApp {
                     // Keep the hole and open its sketch to move or add points.
                     let sketch = match self.doc.feature(id).map(|f| &f.kind) {
                         Some(FeatureKind::Hole(h)) => Some(h.sketch),
+                        Some(FeatureKind::FastenerBoss(b)) => Some(b.sketch),
                         _ => None,
                     };
                     self.finish_editor(true);
@@ -4756,6 +4813,7 @@ fn kind_name(k: &FeatureKind) -> &'static str {
         FeatureKind::Loft(_) => "Loft",
         FeatureKind::Combine(_) => "Combine",
         FeatureKind::Rib(_) => "Rib",
+        FeatureKind::FastenerBoss(_) => "FastenerBoss",
         FeatureKind::BaseFlange(_) => "BaseFlange",
         FeatureKind::Flange(_) => "Flange",
         FeatureKind::Hem(_) => "Hem",
@@ -4789,6 +4847,7 @@ fn icon(k: &FeatureKind) -> Icon {
         FeatureKind::Dome(_) => Icon::Dome,
         FeatureKind::Loft(_) => Icon::Loft,
         FeatureKind::Rib(_) => Icon::Rib,
+        FeatureKind::FastenerBoss(_) => Icon::FastenerBoss,
         FeatureKind::BaseFlange(_) => Icon::BaseFlange,
         FeatureKind::Flange(_) => Icon::Flange,
         FeatureKind::Hem(_) => Icon::Hem,
@@ -5298,6 +5357,178 @@ fn default_near_sink(h: &HoleFeature) -> Option<hole::Sink> {
     Some(hole::Sink { diameter: Dim::Value(bore + 1.0), angle: Dim::Value(angle) })
 }
 
+/// The boss a new Fastener Boss command makes: an M3 heat-set insert boss.
+fn default_boss(sketch: u32) -> FastenerBossFeature {
+    use fastener_boss::Fastening;
+    FastenerBossFeature::sized(sketch, Fastening::Insert, hole::Standard::IsoMetric, "M3").unwrap_or(
+        FastenerBossFeature {
+            sketch,
+            diameter: Dim::Value(7.2),
+            end: BossEnd::Height,
+            height: Dim::Value(fastener_boss::DEFAULT_HEIGHT),
+            target: None,
+            gap: Dim::Value(0.0),
+            draft: Dim::Value(fastener_boss::DEFAULT_DRAFT),
+            hole_diameter: Dim::Value(4.0),
+            hole_depth: Some(Dim::Value(6.7)),
+            hole_draft: Dim::Value(0.0),
+            reverse: false,
+            size: None,
+        },
+    )
+}
+
+/// Text buffers for the fastener boss editor's dimension fields.
+fn boss_bufs(b: &FastenerBossFeature) -> HashMap<&'static str, String> {
+    let mut m = HashMap::new();
+    m.insert("diameter", b.diameter.text());
+    m.insert("height", b.height.text());
+    m.insert("gap", b.gap.text());
+    m.insert("draft", b.draft.text());
+    m.insert("hole_diameter", b.hole_diameter.text());
+    if let Some(d) = &b.hole_depth {
+        m.insert("hole_depth", d.text());
+    }
+    m.insert("hole_draft", b.hole_draft.text());
+    m
+}
+
+/// The fastener boss's property panel: fastening and size, the boss, its height and its
+/// hole.
+fn boss_editor(
+    ui: &mut egui::Ui,
+    b: &mut FastenerBossFeature,
+    bufs: &mut HashMap<&'static str, String>,
+    vars: &std::collections::BTreeMap<String, f64>,
+    points: usize,
+    edit_positions: &mut bool,
+    sel_plane: Option<PlaneRef>,
+) -> bool {
+    use fastener_boss::Fastening;
+    use hole::Standard;
+    let mut changed = false;
+    let mut resized = false;
+
+    // Fastening, standard and size fill the diameters and hole depth; any of them can then
+    // be typed over.
+    let fastening = b.size.as_ref().map(|z| z.fastening).unwrap_or_default();
+    let standard = b.size.as_ref().map(|z| z.standard).unwrap_or_default();
+    let size_name = b.size.as_ref().map(|z| z.size.clone()).unwrap_or_else(|| "Custom".into());
+    let mut pick: Option<(Fastening, Standard, String)> = None;
+    let first = |f: Fastening, st: Standard| f.size_names(st).first().map(|s| s.to_string());
+    egui::ComboBox::from_label("For").selected_text(fastening.label()).show_ui(ui, |ui| {
+        for f in Fastening::ALL {
+            if ui.selectable_label(f == fastening, f.label()).clicked() && f != fastening {
+                // Keep the thread size when the other table has it.
+                let same = size_name.trim_end_matches(" (custom)");
+                let name = if f.size_names(standard).contains(&same) {
+                    Some(same.to_string())
+                } else {
+                    first(f, standard)
+                };
+                pick = name.map(|n| (f, standard, n));
+            }
+        }
+    });
+    egui::ComboBox::from_label("Standard").selected_text(standard.label()).show_ui(ui, |ui| {
+        for st in Standard::ALL {
+            if ui.selectable_label(st == standard, st.label()).clicked() && st != standard {
+                pick = first(fastening, st).map(|n| (fastening, st, n));
+            }
+        }
+    });
+    egui::ComboBox::from_label("Size").selected_text(&size_name).show_ui(ui, |ui| {
+        for name in fastening.size_names(standard) {
+            if ui.selectable_label(name == size_name, name).clicked() && name != size_name {
+                pick = Some((fastening, standard, name.to_string()));
+            }
+        }
+    });
+    if let Some((f, st, name)) = pick {
+        resized = b.set_size(f, st, &name);
+    }
+    if fastening == Fastening::Screw {
+        ui.weak("The hole starts at the tap drill. Check the screw maker's pilot hole for your plastic.");
+    }
+
+    ui.add_space(4.0);
+    let field =
+        |ui: &mut egui::Ui,
+         label: &str,
+         dim: &mut Dim,
+         key: &'static str,
+         bufs: &mut HashMap<&'static str, String>| { dim_edit(ui, label, dim, bufs, key, vars) };
+    let mut typed = field(ui, "Diameter at top (mm)", &mut b.diameter, "diameter", bufs);
+    egui::ComboBox::from_label("End condition").selected_text(b.end.label()).show_ui(ui, |ui| {
+        for e in BossEnd::ALL {
+            changed |= ui.selectable_value(&mut b.end, e, e.label()).changed();
+        }
+    });
+    match b.end {
+        BossEnd::Height => changed |= field(ui, "Height (mm)", &mut b.height, "height", bufs),
+        BossEnd::UpToFace => {
+            ui.label(format!(
+                "Up to: {}",
+                b.target.as_ref().map(|t| t.label()).unwrap_or_else(|| "nothing chosen".into())
+            ));
+            match sel_plane {
+                Some(p) => {
+                    if ui.button("Use the selected plane or face").clicked() {
+                        b.target = Some(p);
+                        changed = true;
+                    }
+                }
+                None => {
+                    ui.weak("Select the plane or flat face the top of the boss meets.");
+                }
+            }
+            changed |= field(ui, "Gap (mm)", &mut b.gap, "gap", bufs);
+        }
+    }
+    changed |= field(ui, "Draft (deg)", &mut b.draft, "draft", bufs);
+
+    ui.add_space(4.0);
+    typed |= field(ui, "Hole diameter (mm)", &mut b.hole_diameter, "hole_diameter", bufs);
+    let mut to_base = b.hole_depth.is_none();
+    if ui.checkbox(&mut to_base, "Hole down to the base").changed() {
+        b.hole_depth = if to_base {
+            None
+        } else {
+            let depth = b
+                .size
+                .as_ref()
+                .filter(|z| z.fastening == Fastening::Insert)
+                .and_then(|z| fastener_boss::insert(z.standard, z.size.trim_end_matches(" (custom)")));
+            Some(Dim::Value(depth.map_or(fastener_boss::DEFAULT_HEIGHT / 2.0, |i| i.hole_depth())))
+        };
+        resized = true;
+    }
+    if let Some(d) = &mut b.hole_depth {
+        typed |= field(ui, "Hole depth from top (mm)", d, "hole_depth", bufs);
+    }
+    changed |= field(ui, "Hole draft (deg)", &mut b.hole_draft, "hole_draft", bufs);
+    changed |= ui.checkbox(&mut b.reverse, "Reverse direction").changed();
+    // A size typed over by hand is no longer the table's.
+    if typed {
+        if let Some(z) = &mut b.size {
+            z.size = format!("{} (custom)", z.size.trim_end_matches(" (custom)"));
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.label(match points {
+        1 => "1 boss, at the sketch's point.".to_string(),
+        n => format!("{n} bosses, one at each of the sketch's points."),
+    });
+    if ui.button("Edit positions").clicked() {
+        *edit_positions = true;
+    }
+    if resized {
+        *bufs = boss_bufs(b);
+    }
+    changed || typed || resized
+}
+
 /// The sketch tools, in the order the sketch panel lists them.
 const SKETCH_TOOLS: [Tool; 38] = [
     Tool::Select,
@@ -5741,6 +5972,50 @@ mod ui_tests {
         h.app.finish_editor(true);
         h.step(vec![]);
         ex
+    }
+
+    #[test]
+    fn fastener_boss_on_a_selected_face_edits_and_undoes() {
+        let mut h = Harness::new();
+        let ex = block(&mut h);
+        let full = 40.0 * 40.0 * 20.0;
+
+        // Nothing selected: the command says what to pick and adds nothing.
+        h.app.selection = Selection::None;
+        let count = h.app.doc.features.len();
+        h.app.cmd_fastener_boss();
+        assert!(h.app.message.as_ref().is_some_and(|(_, m)| m.contains("flat face the boss stands on")));
+        assert_eq!(h.app.doc.features.len(), count);
+        h.app.message = None;
+
+        // On the top face: an M3 heat-set insert boss at the face's middle.
+        h.app.selection = Selection::Face(FaceId { feature: ex, index: FaceId::END_CAP });
+        h.app.cmd_fastener_boss();
+        h.step(vec![]);
+        assert!(matches!(h.app.editor, Some(Editor::Feature { .. })), "the boss editor opens");
+        let boss = h.app.doc.features.last().unwrap().id;
+        // A straight boss, so the volume is a cylinder less the insert's hole.
+        if let Some(FeatureKind::FastenerBoss(b)) = h.app.doc.feature_mut(boss).map(|f| &mut f.kind) {
+            b.draft = Dim::Value(0.0);
+        }
+        h.app.finish_editor(true);
+        h.step(vec![]);
+        let st = &h.app.state;
+        assert!(st.errors.is_empty(), "{:?}", st.errors);
+        let pi = std::f64::consts::PI;
+        let added = pi * 3.6 * 3.6 * 10.0 - pi * 2.0 * 2.0 * 6.7;
+        let v = st.body.mass_properties().volume;
+        assert!((v - (full + added)).abs() / full < 1e-3, "{v}");
+        assert!((st.body.bounds().max.z - 30.0).abs() < 1e-9);
+        assert_eq!(kind_name(&h.app.doc.feature(boss).unwrap().kind), "FastenerBoss");
+        assert_eq!(h.app.doc.feature(boss).unwrap().name, "Fastener-Boss1");
+
+        // Undo takes the boss and its sketch away together.
+        h.app.undo();
+        h.step(vec![]);
+        assert!(h.app.doc.feature(boss).is_none());
+        let v = h.app.state.body.mass_properties().volume;
+        assert!((v - full).abs() / full < 1e-9, "{v}");
     }
 
     #[test]
