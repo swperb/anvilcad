@@ -682,4 +682,43 @@ mod tests {
         assert!(h.app.status.starts_with("Turned cube<1>"), "{}", h.app.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The drag's worker solves only the newest pointer position, so which positions it
+    /// sees depends on timing. A limit must stop the drag exactly at its bound whichever
+    /// they are: here every subset of a 12-step pull past each end of the range.
+    #[test]
+    fn a_limit_stops_a_drag_exactly_whichever_positions_are_solved() {
+        let (mut h, base, cube, dir) = slider();
+        h.app.start_mate();
+        if let Some(t) = h.app.asm.as_mut().and_then(|s| s.mate.as_mut()) {
+            t.kind =
+                super::super::assembly::MATE_TYPES.iter().position(|n| *n == "Limit distance").expect("type");
+        }
+        let (ra, rb) = (face(&h, base, -Vec3::Y), face(&h, cube, -Vec3::Y));
+        h.app.mate_pick(ra);
+        h.app.mate_pick(rb);
+        let t = h.app.asm.as_mut().and_then(|s| s.mate.as_mut()).expect("panel");
+        t.value = "4".into();
+        t.value2 = "12".into();
+        h.app.apply_mate().expect("mate");
+        h.settle();
+        let s = h.app.asm.as_mut().expect("assembly");
+        // The cube's origin starts at y = 8; pull its top's middle to y = 38 or to y = -25.
+        const STEPS: u32 = 12;
+        for (to, bound) in [(38.0, 12.0), (-25.0, 4.0)] {
+            for mask in 0u32..(1 << (STEPS - 1)) {
+                let mut m = s.asm.start_drag(&mut s.parts, &[cube]).expect("drag");
+                let start = m.drag.start()[m.drag.component()];
+                let point = start.to_local3(v3(5.0, 13.0, 20.0));
+                // The last position is always solved; the others only where `mask` says.
+                for k in (1..=STEPS).filter(|&k| k == STEPS || mask & (1 << (k - 1)) != 0) {
+                    let y = 13.0 + (to - 8.0) * f64::from(k) / f64::from(STEPS);
+                    m.drag.to(anvil_model::mates::DragGoal::Move { point, target: v3(5.0, y, 20.0) });
+                }
+                let o = m.drag.placements()[m.drag.component()].origin;
+                assert!((o - v3(0.0, bound, 10.0)).length() < 1e-9, "to {to}, mask {mask:b}: {o:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
