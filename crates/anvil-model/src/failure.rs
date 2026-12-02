@@ -219,7 +219,7 @@ fn does(kind: &FeatureKind) -> Does {
     use FeatureKind::*;
     match kind {
         Sketch(_) => Does::Sketch,
-        Extrude(_) | Rib(_) => Does::Extrude,
+        Extrude(_) | Rib(_) | BaseFlange(_) => Does::Extrude,
         Revolve(_) => Does::Revolve,
         Sweep(_) => Does::Sweep,
         Loft(_) => Does::Loft,

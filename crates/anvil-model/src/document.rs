@@ -848,6 +848,9 @@ pub enum FeatureKind {
     Scale(crate::bodies::ScaleFeature),
     Rib(crate::rib::RibFeature),
     FastenerBoss(crate::fastener_boss::FastenerBossFeature),
+    BaseFlange(crate::sheet_metal::BaseFlangeFeature),
+    Flange(crate::sheet_metal::FlangeFeature),
+    Hem(crate::sheet_metal::HemFeature),
 }
 
 impl FeatureKind {
@@ -879,6 +882,9 @@ impl FeatureKind {
             FeatureKind::Combine(_) => "Combine",
             FeatureKind::Rib(_) => "Rib",
             FeatureKind::FastenerBoss(_) => "Fastener-Boss",
+            FeatureKind::BaseFlange(_) => "Base Flange",
+            FeatureKind::Flange(_) => "Flange",
+            FeatureKind::Hem(_) => "Hem",
             FeatureKind::MoveCopy(_) => "Body-Move/Copy",
             FeatureKind::DeleteBody(d) if d.keep => "Keep Body",
             FeatureKind::DeleteBody(_) => "Delete Body",
@@ -917,6 +923,9 @@ impl FeatureKind {
             FeatureKind::Loft(l) => l.profiles.clone(),
             FeatureKind::Rib(r) => vec![r.sketch],
             FeatureKind::FastenerBoss(b) => b.dependencies(),
+            FeatureKind::BaseFlange(b) => vec![b.sketch],
+            FeatureKind::Flange(f) => edge_features(f.edge.as_slice()),
+            FeatureKind::Hem(h) => edge_features(h.edge.as_slice()),
             FeatureKind::Combine(c) => c.bodies.iter().chain(c.main.iter()).map(|b| b.feature).collect(),
             FeatureKind::MoveCopy(m) => m.bodies.iter().map(|b| b.feature).collect(),
             FeatureKind::DeleteBody(d) => d.bodies.iter().map(|b| b.feature).collect(),
@@ -1053,6 +1062,10 @@ pub struct Document {
     /// Parameters with a value per configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub configured: Vec<ConfiguredParam>,
+    /// The sheet-metal parameters, once a Base Flange has made this a sheet-metal part
+    /// (`docs/re/sheet-metal.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_metal: Option<crate::sheet_metal::SheetMetal>,
 }
 
 impl Default for Document {
@@ -1119,6 +1132,7 @@ impl Document {
             configurations: vec![Configuration::new(1, DEFAULT_CONFIGURATION)],
             active_configuration: 1,
             configured: Vec::new(),
+            sheet_metal: None,
         }
     }
 

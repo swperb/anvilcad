@@ -30,6 +30,7 @@ pub mod refgeom;
 mod revolve;
 pub mod rib;
 pub mod section;
+pub mod sheet_metal;
 pub mod step;
 pub mod sweep;
 pub mod thin;
@@ -54,6 +55,10 @@ pub use refgeom::{
 };
 pub use rib::{RibFeature, RibSides};
 pub use section::{SectionPlane, SectionView};
+pub use sheet_metal::{
+    BaseFlangeFeature, FlangeFeature, FlangePosition, HemFeature, HemKind, HemPosition, LengthFrom, Sheet,
+    SheetMetal,
+};
 pub use sweep::{SweepDirection, SweepFeature};
 
 #[cfg(test)]

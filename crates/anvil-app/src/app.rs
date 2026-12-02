@@ -24,6 +24,7 @@ mod interference;
 use configs::{ConfigUi, Manager};
 mod navigation;
 mod scripting;
+mod sheet_metal;
 mod variable_size;
 pub use scripting::BUILTIN_COMMANDS;
 
@@ -39,6 +40,7 @@ enum Selection {
 enum Tab {
     Features,
     Sketch,
+    SheetMetal,
     Evaluate,
 }
 
@@ -1119,6 +1121,56 @@ impl AnvilApp {
         });
     }
 
+    /// Starts a Base Flange on the selected sketch. The first one gives the part its
+    /// sheet-metal parameters, with a bend radius the part's material allows.
+    fn cmd_base_flange(&mut self) {
+        let fresh = self.doc.sheet_metal.is_none();
+        self.begin_feature(|_, sk| Some(FeatureKind::BaseFlange(BaseFlangeFeature::new(sk))));
+        let started = match &self.editor {
+            Some(Editor::Feature { id, is_new: true, .. }) => {
+                matches!(self.doc.feature(*id).map(|f| &f.kind), Some(FeatureKind::BaseFlange(_)))
+            }
+            _ => false,
+        };
+        if fresh && started {
+            let mut params = SheetMetal::default();
+            let t = 2.0;
+            if let Some((min, _)) = self.doc.min_bend_radius(t) {
+                if min > 2.0 {
+                    params.bend_radius = Dim::Value(min);
+                }
+            }
+            self.doc.sheet_metal = Some(params);
+            self.rebuild();
+        }
+    }
+
+    /// Starts a Flange (or a Hem) waiting for its edge to be picked.
+    fn cmd_sheet_edge(&mut self, hem: bool) {
+        let what = if hem { "Hem" } else { "Flange" };
+        if self.doc.sheet_metal.is_none() || self.state.body.is_empty() {
+            self.message = Some((
+                what.into(),
+                format!(
+                    "Start the part with a Base Flange first; a {} goes on an edge of its sheet.",
+                    what.to_lowercase()
+                ),
+            ));
+            return;
+        }
+        if self.sketch.is_some() {
+            self.exit_sketch();
+        }
+        let before = self.doc.clone();
+        let kind = if hem {
+            FeatureKind::Hem(HemFeature::default())
+        } else {
+            FeatureKind::Flange(FlangeFeature::default())
+        };
+        let id = self.doc.add_feature(kind);
+        self.open_editor(id, before, true);
+    }
+
     /// The body features, in the Bodies menu's order. Each starts on every body; the
     /// panel picks them.
     fn cmd_body(&mut self, which: usize) {
@@ -1253,7 +1305,10 @@ impl AnvilApp {
     fn pick_target(&self) -> Option<(u32, PickKind)> {
         let Some(Editor::Feature { id, .. }) = &self.editor else { return None };
         match self.doc.feature(*id)?.kind {
-            FeatureKind::Fillet(_) | FeatureKind::Chamfer(_) => Some((*id, PickKind::Edges)),
+            FeatureKind::Fillet(_)
+            | FeatureKind::Chamfer(_)
+            | FeatureKind::Flange(_)
+            | FeatureKind::Hem(_) => Some((*id, PickKind::Edges)),
             FeatureKind::Shell(_) | FeatureKind::Draft(_) | FeatureKind::Dome(_) => {
                 Some((*id, PickKind::Faces))
             }
@@ -1664,9 +1719,12 @@ impl AnvilApp {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            for (t, label) in
-                [(Tab::Features, "Features"), (Tab::Sketch, "Sketch"), (Tab::Evaluate, "Evaluate")]
-            {
+            for (t, label) in [
+                (Tab::Features, "Features"),
+                (Tab::Sketch, "Sketch"),
+                (Tab::SheetMetal, "Sheet Metal"),
+                (Tab::Evaluate, "Evaluate"),
+            ] {
                 if theme::tab(ui, label, self.tab == t).on_hover_text("Ctrl+Page Up / Page Down").clicked() {
                     self.tab = t;
                 }
@@ -1680,6 +1738,7 @@ impl AnvilApp {
             Tab::Features => "features",
             Tab::Sketch if self.sketch.is_some() => "sketching",
             Tab::Sketch => "sketch",
+            Tab::SheetMetal => "sheetmetal",
             Tab::Evaluate => "evaluate",
         };
         theme::command_bar(ui, key, |ui| match self.tab {
@@ -1840,6 +1899,28 @@ impl AnvilApp {
                         self.exit_sketch();
                     }
                 }
+            }
+            Tab::SheetMetal => {
+                theme::command_group(ui, "Sheet Metal", |ui| {
+                    if theme::command_button(ui, Icon::BaseFlange, "Base Flange", None)
+                        .on_hover_text("Make a plate from a closed sketch, or a bent part from open lines")
+                        .clicked()
+                    {
+                        self.cmd_base_flange();
+                    }
+                    if theme::command_button(ui, Icon::Flange, "Flange", None)
+                        .on_hover_text("Bend a wall up from a straight edge of the sheet")
+                        .clicked()
+                    {
+                        self.cmd_sheet_edge(false);
+                    }
+                    if theme::command_button(ui, Icon::Hem, "Hem", None)
+                        .on_hover_text("Fold an edge of the sheet back over itself")
+                        .clicked()
+                    {
+                        self.cmd_sheet_edge(true);
+                    }
+                });
             }
             Tab::Evaluate => {
                 theme::command_group(ui, "Analyze", |ui| {
@@ -2191,6 +2272,22 @@ impl AnvilApp {
                     _ => 0,
                 };
                 let mut edit_positions = false;
+                // The part's sheet-metal parameters, which the Base Flange panel edits.
+                let mut sheet_params = self.doc.sheet_metal.clone();
+                let sheet_info = sheet_metal::SheetInfo {
+                    sheet: self.doc.sheet(&vars).ok(),
+                    min_radius: self
+                        .doc
+                        .sheet(&vars)
+                        .ok()
+                        .and_then(|s| self.doc.min_bend_radius(s.thickness)),
+                };
+                let sheet_open = match self.doc.feature(id).map(|f| &f.kind) {
+                    Some(FeatureKind::BaseFlange(b)) => self.doc.sketch(b.sketch).is_some_and(|s| {
+                        anvil_model::thin::chains(&s.sketch).is_ok_and(|c| c.iter().any(|c| !c.closed))
+                    }),
+                    _ => false,
+                };
                 let pick = self.pick_body.as_ref().map(|p| (&p.solid, p.edges.as_slice()));
                 let vui = &mut self.variable_ui;
                 let Some(f) = self.doc.feature_mut(id) else {
@@ -2824,9 +2921,34 @@ impl AnvilApp {
                         ui.label(format!("{} face(s) to dome.", d.faces.len()));
                         ui.weak("Click flat round faces to add or remove them.");
                     }
+                    FeatureKind::BaseFlange(b) => {
+                        ui.label(format!(
+                            "Sketch: {}",
+                            sketch_names.get(&b.sketch).cloned().unwrap_or_default()
+                        ));
+                        changed |= sheet_metal::base_flange_panel(
+                            ui,
+                            b,
+                            &mut sheet_params,
+                            sheet_open,
+                            &sheet_info,
+                            bufs,
+                            &vars,
+                        );
+                    }
+                    FeatureKind::Flange(fl) => {
+                        changed |= sheet_metal::flange_panel(ui, fl, &sheet_info, bufs, &vars);
+                    }
+                    FeatureKind::Hem(h) => {
+                        changed |= sheet_metal::hem_panel(ui, h, &sheet_info, bufs, &vars);
+                    }
                     _ => {
                         ui.weak("This feature has no options to edit here yet.");
                     }
+                }
+                if sheet_params != self.doc.sheet_metal {
+                    self.doc.sheet_metal = sheet_params;
+                    changed = true;
                 }
                 if let Some(e) = self.state.errors.get(&id).cloned() {
                     feature_error(ui, &e);
@@ -3449,6 +3571,9 @@ impl AnvilApp {
             match (&mut f.kind, edge, face) {
                 (FeatureKind::Fillet(fl), Some(e), _) => toggle(&mut fl.edges, e),
                 (FeatureKind::Chamfer(ch), Some(e), _) => toggle(&mut ch.edges, e),
+                // A flange or hem goes on one edge: a click picks it, or clears it again.
+                (FeatureKind::Flange(fl), Some(e), _) => fl.edge = (fl.edge != Some(e)).then_some(e),
+                (FeatureKind::Hem(h), Some(e), _) => h.edge = (h.edge != Some(e)).then_some(e),
                 (FeatureKind::Shell(sh), _, Some(face)) => toggle_face(&mut sh.remove, face),
                 (FeatureKind::Draft(d), _, Some(face)) => toggle_face(&mut d.faces, face),
                 (FeatureKind::Dome(d), _, Some(face)) => toggle_face(&mut d.faces, face),
@@ -3475,6 +3600,8 @@ impl AnvilApp {
         let chosen: &[EdgeRef] = match self.doc.feature(id).map(|f| &f.kind) {
             Some(FeatureKind::Fillet(f)) => &f.edges,
             Some(FeatureKind::Chamfer(c)) => &c.edges,
+            Some(FeatureKind::Flange(f)) => f.edge.as_slice(),
+            Some(FeatureKind::Hem(h)) => h.edge.as_slice(),
             _ => &[],
         };
         for e in &pb.edges {
@@ -4338,7 +4465,7 @@ impl AnvilApp {
         if ctrl(Key::B) {
             self.rebuild();
         }
-        let tabs = [Tab::Features, Tab::Sketch, Tab::Evaluate];
+        let tabs = [Tab::Features, Tab::Sketch, Tab::SheetMetal, Tab::Evaluate];
         let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
         if ctrl(Key::PageDown) {
             self.tab = tabs[(at + 1) % tabs.len()];
@@ -4687,6 +4814,9 @@ fn kind_name(k: &FeatureKind) -> &'static str {
         FeatureKind::Combine(_) => "Combine",
         FeatureKind::Rib(_) => "Rib",
         FeatureKind::FastenerBoss(_) => "FastenerBoss",
+        FeatureKind::BaseFlange(_) => "BaseFlange",
+        FeatureKind::Flange(_) => "Flange",
+        FeatureKind::Hem(_) => "Hem",
         FeatureKind::MoveCopy(_) => "MoveCopy",
         FeatureKind::DeleteBody(_) => "DeleteBody",
         FeatureKind::Split(_) => "Split",
@@ -4718,6 +4848,9 @@ fn icon(k: &FeatureKind) -> Icon {
         FeatureKind::Loft(_) => Icon::Loft,
         FeatureKind::Rib(_) => Icon::Rib,
         FeatureKind::FastenerBoss(_) => Icon::FastenerBoss,
+        FeatureKind::BaseFlange(_) => Icon::BaseFlange,
+        FeatureKind::Flange(_) => Icon::Flange,
+        FeatureKind::Hem(_) => Icon::Hem,
         FeatureKind::Combine(_)
         | FeatureKind::MoveCopy(_)
         | FeatureKind::DeleteBody(_)
@@ -6258,6 +6391,80 @@ mod ui_tests {
         // faceted in 10-degree chords, which over-cuts this small region by about 2%.
         let expected = (1.0 - std::f64::consts::PI / 4.0) * 4.0 * len;
         assert!((removed - expected).abs() / expected < 0.03, "removed {removed}, expected {expected}");
+    }
+
+    /// Issue #91: a Base Flange on a sketch gives the part its sheet-metal parameters; a
+    /// Flange goes on the edge clicked; OK keeps it, and undo takes each back in turn.
+    #[test]
+    fn base_flange_then_flange_by_clicking_an_edge_and_undo() {
+        let mut h = Harness::new();
+        let mut doc = Document::new();
+        let mut sf = SketchFeature::new(PlaneRef::Top);
+        sf.sketch.add_rectangle(v2(-30.0, -20.0), v2(30.0, 20.0));
+        let sk = doc.add_feature(FeatureKind::Sketch(sf));
+        h.app.load_document(doc, None);
+        h.step(vec![]);
+        h.app.selection = Selection::Feature(sk);
+        h.app.cmd_base_flange();
+        let bf = match &h.app.editor {
+            Some(Editor::Feature { id, .. }) => *id,
+            _ => panic!("base flange editor not open"),
+        };
+        assert_eq!(h.app.doc.sheet_metal, Some(SheetMetal::default()));
+        h.app.finish_editor(true);
+        h.step(vec![]);
+        assert!(h.app.state.errors.is_empty(), "{:?}", h.app.state.errors);
+        let plate = h.app.state.body.mass_properties().volume;
+        assert!((plate - 60.0 * 40.0 * 2.0).abs() < 1e-6, "{plate}");
+
+        h.app.cmd_sheet_edge(false);
+        h.step(vec![]);
+        let fl = match &h.app.editor {
+            Some(Editor::Feature { id, .. }) => *id,
+            _ => panic!("flange editor not open"),
+        };
+        // Click a top edge of the plate, the one nearest the viewer.
+        let body = h.app.pick_body.as_ref().unwrap();
+        let (cam, rect) = (h.app.camera, h.app.view_rect);
+        let target = body
+            .edges
+            .iter()
+            .filter(|e| {
+                let f = e.faces;
+                f.a.feature == bf
+                    && f.b.feature == bf
+                    && (f.a.index == FaceId::END_CAP || f.b.index == FaceId::END_CAP)
+            })
+            .max_by(|a, b| {
+                let y = |e: &anvil_kernel::solid::ModelEdge| cam.project((e.seg[0] + e.seg[1]) * 0.5, rect).y;
+                y(a).total_cmp(&y(b))
+            })
+            .copied()
+            .expect("a top edge");
+        let p = cam.project((target.seg[0] + target.seg[1]) * 0.5, rect);
+        h.click(p);
+        match &h.app.doc.feature(fl).unwrap().kind {
+            FeatureKind::Flange(f) => assert_eq!(f.edge, Some(target.faces)),
+            _ => unreachable!(),
+        }
+        h.app.finish_editor(true);
+        h.step(vec![]);
+        assert!(h.app.state.errors.is_empty(), "{:?}", h.app.state.errors);
+        let len = (target.seg[0] - target.seg[1]).length();
+        // Outside face on the edge, 90 degrees, 20 long, R = T = 2: trims R + T, adds a
+        // quarter annulus and a 16 mm run.
+        let added = len * (std::f64::consts::PI / 4.0 * 12.0 + 2.0 * 16.0 - 2.0 * 4.0);
+        let v = h.app.state.body.mass_properties().volume;
+        assert!((v - plate - added).abs() / added < 0.02, "{v} vs {}", plate + added);
+
+        h.app.undo();
+        assert!(h.app.doc.feature(fl).is_none());
+        h.app.undo();
+        assert!(h.app.doc.feature(bf).is_none());
+        assert_eq!(h.app.doc.sheet_metal, None);
+        h.app.redo();
+        h.app.redo();
+        assert!(h.app.doc.feature(fl).is_some());
     }
 
     /// A fillet too large for some of its edges marks those edges while it is edited,
