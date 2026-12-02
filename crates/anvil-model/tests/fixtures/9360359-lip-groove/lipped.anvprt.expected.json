@@ -1,0 +1,27 @@
+{
+  "active_configuration": "Default",
+  "configurations": [
+    {
+      "bbox_max": [
+        180.0,
+        50.0,
+        28.0
+      ],
+      "bbox_min": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "bodies": 2,
+      "faces": 36,
+      "name": "Default",
+      "surface_area": 33803.35999999999,
+      "volume": 38571.151999999995
+    }
+  ],
+  "format": "anvil-part",
+  "format_version": 1,
+  "recorded_by": "9360359 with lip and groove (#64), cargo test fixture_generator",
+  "resaves_unchanged": true,
+  "saved_by": "9360359 with lip and groove (#64), cargo test fixture_generator"
+}

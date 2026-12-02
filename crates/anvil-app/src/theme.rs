@@ -322,6 +322,8 @@ pub enum Icon {
     Flange,
     /// A hem: a sheet folded back over itself.
     Hem,
+    /// A lip and groove: two wall sections, the upper one's lip in the lower one's step.
+    LipGroove,
     Bodies,
     Section,
     Convert,
@@ -624,6 +626,25 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, ink: Color32,
             path(&[(1.5, 11.5), (10.0, 11.5)], ln);
             arc((10.0, 10.5), 1.0, -90.0, 90.0, hi);
             path(&[(10.0, 9.5), (3.5, 9.5), (3.5, 7.0)], ln);
+        }
+        Icon::LipGroove => {
+            // The lower half's wall with a step cut in its inner top corner, and the upper
+            // half's wall with a lip hanging down into the step.
+            poly(&[(4.0, 15.0), (11.0, 15.0), (11.0, 11.0), (8.0, 11.0), (8.0, 9.0), (4.0, 9.0)], tint, ln);
+            poly(
+                &[
+                    (4.0, 1.0),
+                    (11.0, 1.0),
+                    (11.0, 7.0),
+                    (10.5, 7.0),
+                    (10.5, 10.0),
+                    (8.5, 10.0),
+                    (8.5, 7.0),
+                    (4.0, 7.0),
+                ],
+                Color32::TRANSPARENT,
+                hi,
+            );
         }
         Icon::Bodies => {
             // Two overlapping blocks.

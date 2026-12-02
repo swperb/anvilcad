@@ -18,6 +18,7 @@ pub mod failure;
 pub mod hole;
 pub mod interference;
 pub mod kernel;
+pub mod lip_groove;
 pub mod loft;
 pub mod material;
 pub mod mates;
@@ -43,6 +44,7 @@ pub use config::{ConfigError, ConfigParam, ConfigValue, Configuration, Configure
 pub use document::*;
 pub use failure::{Cause, FeatureError};
 pub use hole::{HoleEnd, HoleFeature, HoleKind, HoleSize, Sink};
+pub use lip_groove::{LipGrooveFeature, LipOrGroove, RimEdge};
 pub use loft::LoftFeature;
 pub use material::{Material, MaterialClass};
 pub use modify::{DomeFeature, DraftFeature, Propagation};
