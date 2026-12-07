@@ -14,6 +14,7 @@
 use crate::document::*;
 use crate::exact;
 use crate::failure::{mm, sketch_failed, sketch_missing, Cause};
+use crate::flat_pattern::{Base, Run};
 use crate::material::MaterialClass;
 use crate::rebuild::{BuildState, ExactBody};
 use crate::refgeom::value;
@@ -596,7 +597,11 @@ impl Document {
             (profiles, z.0, z.1)
         };
         let tools = exact::extrude(&profiles, &frame, z0, z1, id)?;
-        join(st, id, &[], &tools, "base flange")
+        join(st, id, &[], &tools, "base flange")?;
+        let segs: Vec<Vec<Seg2>> = all.into_iter().map(|c| c.segs).collect();
+        let base = if open { Base::Open(&segs) } else { Base::Plate(&profiles) };
+        st.flat.base_flange(id, sheet, &frame, base, bf.flip_side, (z0, z1));
+        Ok(())
     }
 
     pub(crate) fn rebuild_flange(
@@ -653,7 +658,9 @@ impl Document {
         let site = edge_site(&bodies, &edge, t, fl.reverse)?;
         let cut = self.trim_for(&bodies, &site, u0, t, id)?;
         let tool = exact::extrude(&[bend_section(u0, r, t, angle, run)], &site.frame, site.w0, site.w1, id)?;
-        join(st, id, &cut, &tool, "flange")
+        join(st, id, &cut, &tool, "flange")?;
+        st.flat.attach(id, &site, u0, r, angle, Run::Straight(run));
+        Ok(())
     }
 
     /// The trim for a bend starting at `u0`, after checking there is flat sheet to take
@@ -755,8 +762,10 @@ impl Document {
         };
         let bodies = self.sheet_bodies(st)?;
         let site = edge_site(&bodies, &edge, t, hm.reverse)?;
+        let mut flat_run = Run::Straight(run);
         let section = if hm.kind == HemKind::Teardrop {
             let (section, qi, qo) = teardrop_section(u0, r, t, angle);
+            flat_run = Run::Teardrop { qi, qo };
             let lands = |q: Vec2| site.solid_at(&bodies, v2(q.x, -0.5 * t));
             if !(qi.x < u0 - 1e-6 && lands(qi) && lands(qo)) {
                 return Err(Cause::told(
@@ -770,7 +779,9 @@ impl Document {
         };
         let cut = self.trim_for(&bodies, &site, u0, t, id)?;
         let tool = exact::extrude(&[section], &site.frame, site.w0, site.w1, id)?;
-        join(st, id, &cut, &tool, "hem")
+        join(st, id, &cut, &tool, "hem")?;
+        st.flat.attach(id, &site, u0, r, angle, flat_run);
+        Ok(())
     }
 }
 

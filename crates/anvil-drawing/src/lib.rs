@@ -25,6 +25,7 @@ pub mod dims;
 pub mod document;
 pub mod dxf;
 pub mod edit;
+pub mod flat_dxf;
 pub mod hlr;
 pub mod layout;
 pub mod pdf;

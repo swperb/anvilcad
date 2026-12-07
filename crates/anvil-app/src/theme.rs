@@ -324,6 +324,8 @@ pub enum Icon {
     Flange,
     /// A hem: a sheet folded back over itself.
     Hem,
+    /// A flat pattern: a flat blank with a dashed bend line across it.
+    FlatPattern,
     Bodies,
     Section,
     Convert,
@@ -633,6 +635,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, ink: Color32,
             path(&[(1.5, 11.5), (10.0, 11.5)], ln);
             arc((10.0, 10.5), 1.0, -90.0, 90.0, hi);
             path(&[(10.0, 9.5), (3.5, 9.5), (3.5, 7.0)], ln);
+        }
+        Icon::FlatPattern => {
+            // A flat blank seen from above, a bend line dashed across it.
+            poly(&[(1.5, 3.5), (14.5, 3.5), (14.5, 12.5), (1.5, 12.5)], tint, ln);
+            for (y0, y1) in [(3.5, 5.5), (7.0, 9.0), (10.5, 12.5)] {
+                line((9.5, y0), (9.5, y1), hi);
+            }
         }
         Icon::Bodies => {
             // Two overlapping blocks.

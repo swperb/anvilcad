@@ -59,6 +59,9 @@ pub struct BuildState {
     /// The faceted body from then is kept too, in case the faceted attempt changed it
     /// before failing.
     parked: Option<(u32, Vec<ExactBody>, Solid)>,
+    /// How the sheet lies flat, recorded by the sheet-metal features (see
+    /// [`crate::flat_pattern`]).
+    pub(crate) flat: crate::flat_pattern::FlatModel,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
