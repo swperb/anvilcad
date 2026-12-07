@@ -30,6 +30,8 @@
 //!   for builds before them. `generate_sheet_metal_fixture` writes that part alone.
 //! - `FeatureKind::LipGroove` (Lip and Groove, #64); for older builds, drop
 //!   `lipped.anvprt`.
+//! - `snap_hooked()` uses `FeatureKind::SnapHook` (#63); leave out `snap-hooked.anvprt` for
+//!   builds before it. `generate_snap_hook_fixture` writes that part alone.
 //!
 //! `rerecord_expected_values` measures committed fixtures again with this build, for a
 //! change that is meant to move rebuilt geometry; the files themselves never change.
@@ -701,6 +703,55 @@ fn save_part(dir: &Path, file: &str, doc: Document, build: &str) {
     write_expected(&path, &part_expected(&path, build, build));
 }
 
+/// An ABS lid with snap hooks on its underside: SnapHook, two pointing out over opposite
+/// ends with their length from a variable, and a releasable one with a 45 degree
+/// underside.
+fn snap_hooked() -> Document {
+    let mut doc = Document::new();
+    doc.custom_properties[0].value = "Fixture: snap hooks on a lid".into();
+    doc.material = material("ABS");
+    var(&mut doc, "arm", "12");
+    let s = sketch(&mut doc, PlaneRef::Front, |s| {
+        s.add_rectangle(v2(0.0, 0.0), v2(80.0, 50.0));
+    });
+    boss(&mut doc, s, 2.0);
+    let under = doc.add_feature(FeatureKind::Plane(PlaneFeature {
+        base: PlaneRef::Front,
+        offset: val(2.0),
+        ..Default::default()
+    }));
+    for (x, direction) in [(6.0, 180.0), (74.0, 0.0)] {
+        let at = sketch(&mut doc, PlaneRef::Feature(under), |s| {
+            s.add_point(v2(x, 25.0));
+        });
+        let mut hook = SnapHookFeature::new(at, direction);
+        hook.length = Dim::Expr("arm".into());
+        doc.add_feature(FeatureKind::SnapHook(hook));
+    }
+    let side = sketch(&mut doc, PlaneRef::Feature(under), |s| {
+        s.add_point(v2(40.0, 44.0));
+    });
+    let mut releasable = SnapHookFeature::new(side, 90.0);
+    releasable.retention_angle = val(45.0);
+    releasable.width = val(8.0);
+    doc.add_feature(FeatureKind::SnapHook(releasable));
+    doc
+}
+
+/// Writes `snap-hooked.anvprt` alone, for the build that added the snap hook.
+#[test]
+#[ignore = "writes fixture files; run on purpose with ANVIL_FIXTURE_DIR and ANVIL_FIXTURE_BUILD set"]
+fn generate_snap_hook_fixture() {
+    let (Ok(dir), Ok(build)) = (std::env::var("ANVIL_FIXTURE_DIR"), std::env::var("ANVIL_FIXTURE_BUILD"))
+    else {
+        eprintln!("set ANVIL_FIXTURE_DIR and ANVIL_FIXTURE_BUILD to write fixtures");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    save_part(&dir, "snap-hooked.anvprt", snap_hooked(), &build);
+}
+
 /// Writes `sheet-metal.anvprt` alone, for the build that added the sheet-metal features.
 #[test]
 #[ignore = "writes fixture files; run on purpose with ANVIL_FIXTURE_DIR and ANVIL_FIXTURE_BUILD set"]
@@ -739,6 +790,7 @@ fn generate_fixtures() {
     save_part(&dir, "configured.anvprt", plate, &build);
     save_part(&dir, "template.anvprtdot", template(), &build);
     save_part(&dir, "sheet-metal.anvprt", sheet_metal(), &build);
+    save_part(&dir, "snap-hooked.anvprt", snap_hooked(), &build);
 
     // An assembly of three of the parts above, one of them in a named configuration.
     let mut asm = Assembly::new();

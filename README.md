@@ -121,6 +121,9 @@ macOS the command-line tools are also inside the app, in
 - Lip and Groove: a lip or the matching groove along the inner or outer edge of a shelled
   case's rim, from one set of numbers for both halves, with exact faces
   ([spec](docs/re/fastening-features.md))
+- Snap Hook: cantilever snap-fit hooks at sketch points, with a tapered arm, insertion and
+  retention angles, and the strain at the root checked against the part's material
+  ([spec](docs/re/snap-hooks.md))
 - Lofts between two profiles (exact ruled faces) or through three or more
 - Multibody parts: Combine (add, subtract, common), Move/Copy, Delete/Keep, Split and Scale,
   and extrusions that leave a separate body ([spec](docs/re/multibody.md))

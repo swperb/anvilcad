@@ -2,6 +2,8 @@
 
 Features that make the parts of a plastic case fasten and fit together. Each has its own
 section, written from its own sources: fastener bosses, then lips and grooves.
+Snap hooks, another of the fastening features, have their own specification in
+[snap-hooks.md](snap-hooks.md).
 
 ## Fastener bosses
 
