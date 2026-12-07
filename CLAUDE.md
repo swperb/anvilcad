@@ -177,6 +177,9 @@ another is using.
 - For changes that could behave differently on Linux (Wayland or X11, file dialogs, fonts,
   rendering, paths), run `scripts/linuxvm/linuxvm check`, and `linuxvm gui launch` (GNOME),
   `--headless-wayland` or `--headless-x11` to see the window.
+- The Linux VM may be pinned on as the always-on Claude Code development server
+  ([docs/DEV_SERVER.md](docs/DEV_SERVER.md)); then `winvm` will not shut it down to make room,
+  and says so. Do not unpin it to get the Windows VM running; say so and rely on CI.
 - If `status` shows a VM is unreachable, say so and carry on with local checks; CI's
   `windows-latest` and `ubuntu-latest` jobs still cover the build.
 

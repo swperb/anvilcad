@@ -100,12 +100,36 @@ vm_busy() {
   nas "find .anvil-leases -name '$1.*' -mmin -5 2>/dev/null | grep -v -F '$mine' | grep -q ." 2>/dev/null
 }
 
+# Pins: a test VM can be pinned to stay on (the Linux VM, when it is the always-on Claude
+# development server; docs/DEV_SERVER.md). A pin is a file on the NAS beside the leases, so
+# every agent and both tools see it. Nothing stops a pinned VM to make room; `stop` and
+# `rollback`, asked for by name, still do.
+vm_pinned() { nas "test -f .anvil-leases/$1.pinned" 2>/dev/null; }
+
+# Pins or unpins VM_NAME, and sets TrueNAS to start it at boot to match.
+vm_pin() {
+  case "${1:-}" in
+    on)
+      nas "mkdir -p .anvil-leases && touch .anvil-leases/$VM_NAME.pinned"
+      midclt vm.update "$(vm_id)" '{"autostart":true}' >/dev/null
+      echo "$TOOL: pinned $VM_NAME: it starts with the NAS and no harness command stops it to make room" ;;
+    off)
+      nas "rm -f .anvil-leases/$VM_NAME.pinned"
+      midclt vm.update "$(vm_id)" '{"autostart":false}' >/dev/null
+      echo "$TOOL: unpinned $VM_NAME: other test VMs may shut it down to make room again" ;;
+    *) die "usage: $TOOL devserver pin|unpin" ;;
+  esac
+}
+
 # Shuts down the other running test VMs once no one is using them.
 stop_other_vms() {
   local other waited
   for other in $TEST_VMS; do
     [ "$other" = "$VM_NAME" ] && continue
     [ "$(vm_state "$other" 2>/dev/null)" = RUNNING ] || continue
+    if vm_pinned "$other"; then
+      die "$other is pinned on as the always-on development server, so it is not shut down to make room for $VM_NAME. Add RAM to the NAS (then ANVIL_VM_MODE=parallel), or unpin it with: scripts/linuxvm/linuxvm devserver unpin"
+    fi
     waited=0
     while vm_busy "$other"; do
       [ "$waited" -ge "$ANVIL_VM_WAIT" ] && die "$other is still in use by another agent after ${ANVIL_VM_WAIT}s; try again later, or use --parallel once the NAS has the memory for both"
