@@ -28,6 +28,8 @@
 //!   drop the `mechanical.anvasm` block, which needs them and `Assembly::add_width_mate`.
 //! - `sheet_metal()` uses the sheet-metal features (#91); leave out `sheet-metal.anvprt`
 //!   for builds before them. `generate_sheet_metal_fixture` writes that part alone.
+//! - `FeatureKind::LipGroove` (Lip and Groove, #64); for older builds, drop
+//!   `lipped.anvprt`.
 //! - `snap_hooked()` uses `FeatureKind::SnapHook` (#63); leave out `snap-hooked.anvprt` for
 //!   builds before it. `generate_snap_hook_fixture` writes that part alone.
 //!
@@ -395,6 +397,41 @@ fn fastened() -> Document {
     doc
 }
 
+/// The two halves of a case as two bodies, both shelled open at the top: a lip on the
+/// tray's rim and the matching groove in the lid's, the lip's width from a variable.
+fn lipped() -> Document {
+    let mut doc = Document::new();
+    doc.custom_properties[0].value = "Fixture: lip and groove on the halves of a case".into();
+    var(&mut doc, "lip", "1.2");
+    let half = |doc: &mut Document, x0: f64, h: f64| {
+        let s = sketch(doc, PlaneRef::Front, |s| {
+            s.add_rectangle(v2(x0, 0.0), v2(x0 + 80.0, 50.0));
+        });
+        doc.add_feature(FeatureKind::Extrude(ExtrudeFeature {
+            sketch: s,
+            depth: val(h),
+            merge: false,
+            ..Default::default()
+        }))
+    };
+    let tray = half(&mut doc, 0.0, 25.0);
+    let lid = half(&mut doc, 100.0, 10.0);
+    doc.add_feature(FeatureKind::Shell(ShellFeature {
+        remove: vec![end_cap(tray), end_cap(lid)],
+        thickness: val(2.5),
+    }));
+    let mut lip = LipGrooveFeature::new(LipOrGroove::Lip, vec![end_cap(tray)]);
+    lip.width = Dim::Expr("lip".into());
+    lip.height = val(3.0);
+    doc.add_feature(FeatureKind::LipGroove(lip));
+    let mut groove = LipGrooveFeature::new(LipOrGroove::Groove, vec![end_cap(lid)]);
+    groove.width = Dim::Expr("lip".into());
+    groove.height = val(3.0);
+    groove.clearance = val(0.15);
+    doc.add_feature(FeatureKind::LipGroove(groove));
+    doc
+}
+
 /// Separate bodies combined, moved, copied, split, deleted and scaled: Combine,
 /// MoveCopy, Split, DeleteBody and Scale.
 fn multibody() -> Document {
@@ -746,6 +783,7 @@ fn generate_fixtures() {
     save_part(&dir, "drafted.anvprt", drafted(), &build);
     save_part(&dir, "swept.anvprt", swept(), &build);
     save_part(&dir, "fastened.anvprt", fastened(), &build);
+    save_part(&dir, "lipped.anvprt", lipped(), &build);
     save_part(&dir, "multibody.anvprt", multibody(), &build);
     save_part(&dir, "imported.anvprt", imported(), &build);
     let (plate, plate_base) = configured();
