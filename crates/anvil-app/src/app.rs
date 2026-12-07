@@ -1848,17 +1848,16 @@ impl AnvilApp {
                     if theme::command_button(ui, Icon::Rib, "Rib", None).clicked() {
                         self.cmd_rib();
                     }
-                    if theme::command_button(ui, Icon::FastenerBoss, "Fastener Boss", None)
-                        .on_hover_text("A screw or heat-set insert boss on a face")
-                        .clicked()
-                    {
-                        self.cmd_fastener_boss();
-                    }
-                    if theme::command_button(ui, Icon::SnapHook, "Snap Hook", None)
-                        .on_hover_text("A snap-fit hook on a face, with its root strain checked")
-                        .clicked()
-                    {
-                        self.cmd_snap_hook();
+                    // Features that fasten the halves of a case together.
+                    match command_menu(
+                        ui,
+                        Icon::FastenerBoss,
+                        "Fastening",
+                        &[(Icon::FastenerBoss, "Fastener Boss"), (Icon::SnapHook, "Snap Hook")],
+                    ) {
+                        Some(0) => self.cmd_fastener_boss(),
+                        Some(1) => self.cmd_snap_hook(),
+                        _ => {}
                     }
                     if let Some(i) = command_menu(
                         ui,

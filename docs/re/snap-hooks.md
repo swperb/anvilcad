@@ -83,7 +83,9 @@ Base A is `https://help.solidworks.com/2025/English/SolidWorks/sldworks/`. All w
 - **Decision.** The sketch point is the middle of the root's leading edge: the arm's face
   on the hook side starts there, the arm runs back from it by its root thickness, and it is
   centred across its width on the point.
-- **Decision.** A new Snap Hook command works like Fastener Boss: with a sketch that has
+- **Decision.** The Snap Hook command is on a Fastening menu in the Modify group of the
+  command bar, with Fastener Boss, so the bar still fits a 1280-point window. It works
+  like Fastener Boss: with a sketch that has
   points selected or open, it uses that sketch; with a flat face selected, it makes a
   sketch on that face with one point where the face was clicked (or at its middle). With a
   click it points the hook along whichever of the sketch's axes runs most nearly from the
