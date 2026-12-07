@@ -234,7 +234,7 @@ fn sides(w: &ThinWall, closed: bool, t1: f64, t2: f64) -> (f64, f64) {
 
 /// Rounds the corners between lines of an open chain. `radius_for(turns_left)` gives
 /// the chain's own radius at a corner that turns left (true) or right.
-fn round_corners(
+pub(crate) fn round_corners(
     segs: &[Seg2],
     radius_for: impl Fn(bool) -> f64,
 ) -> Result<Vec<Seg2>, crate::failure::Cause> {

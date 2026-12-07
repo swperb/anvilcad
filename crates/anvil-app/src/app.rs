@@ -22,6 +22,7 @@ mod configs;
 mod drawing;
 mod interference;
 use configs::{ConfigUi, Manager};
+mod flat_pattern;
 mod navigation;
 mod scripting;
 mod sheet_metal;
@@ -159,6 +160,8 @@ pub struct AnvilApp {
     /// While editing a fillet, chamfer or shell: the body before that feature, which is shown
     /// and picked from.
     pick_body: Option<PickBody>,
+    /// The sheet-metal flat pattern, when shown.
+    flat: flat_pattern::FlatView,
     hover_edge: Option<EdgeRef>,
     /// The Variable size list of the fillet or chamfer being edited.
     variable_ui: variable_size::VariableUi,
@@ -255,6 +258,7 @@ impl AnvilApp {
             screenshot: screenshot.map(|p| (p, 0)),
             view_rect: egui::Rect::NOTHING,
             pick_body: None,
+            flat: Default::default(),
             hover_edge: None,
             variable_ui: Default::default(),
             scripted_dialogs: None,
@@ -346,8 +350,15 @@ impl AnvilApp {
             },
             _ => None,
         };
-        let shown =
-            self.pick_body.as_ref().map(|p| &p.solid).or(sectioned.as_ref()).unwrap_or(&self.state.body);
+        // The flat pattern, when shown, takes the folded part's place.
+        let flat = self.flat_body();
+        let shown = self
+            .pick_body
+            .as_ref()
+            .map(|p| &p.solid)
+            .or(flat.as_ref())
+            .or(sectioned.as_ref())
+            .unwrap_or(&self.state.body);
         self.mesh = shown.tessellate();
         self.edges = shown.feature_edges();
         self.scene_dirty = true;
@@ -373,6 +384,7 @@ impl AnvilApp {
         self.sketch = None;
         self.editor = None;
         self.selection = Selection::None;
+        self.flat = Default::default();
         self.fit_pending = true;
         self.cfg.reset();
         self.rebuild();
@@ -1921,6 +1933,26 @@ impl AnvilApp {
                         self.cmd_sheet_edge(true);
                     }
                 });
+                theme::command_group(ui, "Flat Pattern", |ui| {
+                    if theme::command_button(ui, Icon::FlatPattern, "Flat Pattern", None)
+                        .on_hover_text("Show or hide the part laid flat, with its bend lines")
+                        .clicked()
+                    {
+                        self.toggle_flat_pattern();
+                    }
+                    if theme::command_button(ui, Icon::ExportDxf, "Export DXF", None)
+                        .on_hover_text("Write the flat pattern as DXF, bend lines on their own layers")
+                        .clicked()
+                    {
+                        self.export_flat_dxf();
+                    }
+                    if theme::command_button(ui, Icon::BomTable, "Bend Table", None)
+                        .on_hover_text("Write the bend table as CSV")
+                        .clicked()
+                    {
+                        self.export_bend_table();
+                    }
+                });
             }
             Tab::Evaluate => {
                 theme::command_group(ui, "Analyze", |ui| {
@@ -3311,7 +3343,9 @@ impl AnvilApp {
             }
         } else if self.sketch.is_none() {
             self.hover_edge = None;
-            let hit = resp.hover_pos().and_then(|p| {
+            // The flat pattern is a view of the part: its faces are not the part's.
+            let flat = self.flat_on_screen();
+            let hit = resp.hover_pos().filter(|_| !flat).and_then(|p| {
                 let (o, d) = self.camera.ray(p, rect);
                 self.state.body.raycast(o, d)
             });
@@ -3423,6 +3457,7 @@ impl AnvilApp {
         self.draw_planes(&painter, rect);
         self.draw_model_sketches(&painter, rect);
         self.draw_picked_edges(&painter, rect);
+        self.draw_bend_lines(&painter, rect);
         if let Some(s) = &self.asm {
             let stroke = Stroke::new(3.0_f32, pal.accent);
             for seg in s.highlighted_edges() {
@@ -4022,6 +4057,7 @@ impl AnvilApp {
     fn windows(&mut self, ctx: &egui::Context) {
         self.measure_window(ctx);
         self.section_window(ctx);
+        self.flat_window(ctx);
         let mut open = self.windows.properties;
         egui::Window::new("Properties").open(&mut open).default_width(460.0).show(ctx, |ui| {
             ui.label(RichText::new("Material").strong());
@@ -6465,6 +6501,70 @@ mod ui_tests {
         h.app.redo();
         h.app.redo();
         assert!(h.app.doc.feature(fl).is_some());
+    }
+
+    /// Issue #92: Flat Pattern shows the part laid flat in place of the folded part, its
+    /// window has the bend table, and the DXF and bend-table exports write files that read
+    /// back; running it again shows the folded part.
+    #[test]
+    fn flat_pattern_shows_and_exports() {
+        let mut h = Harness::new();
+        let mut doc = Document::new();
+        doc.sheet_metal = Some(SheetMetal::default());
+        let mut sf = SketchFeature::new(PlaneRef::Front);
+        sf.sketch.add_rectangle(v2(0.0, 0.0), v2(100.0, 40.0));
+        let sk = doc.add_feature(FeatureKind::Sketch(sf));
+        doc.add_feature(FeatureKind::BaseFlange(BaseFlangeFeature::new(sk)));
+        let st = doc.rebuild();
+        let mid = anvil_kernel::Vec3 { x: 100.0, y: 20.0, z: 2.0 };
+        let edge = st
+            .body
+            .model_edges()
+            .iter()
+            .find(|e| ((e.seg[0] + e.seg[1]) * 0.5 - mid).length() < 1e-6)
+            .map(|e| e.faces)
+            .expect("end edge");
+        doc.add_feature(FeatureKind::Flange(anvil_model::FlangeFeature {
+            edge: Some(edge),
+            position: anvil_model::FlangePosition::BendAtEdge,
+            ..Default::default()
+        }));
+        h.app.load_document(doc, None);
+        h.step(vec![]);
+        let top = |h: &Harness| h.app.mesh.positions.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        let far = |h: &Harness| h.app.mesh.positions.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        assert!((top(&h) - 20.0).abs() < 1e-6, "folded, the flange stands 20 high");
+        h.app.run_builtin(&h.ctx.clone(), "Flat Pattern").expect("runs");
+        h.step(vec![]);
+        // Flat: R = T = 2, K = 0.5, a 20 mm flange from the outer sharp.
+        let ba = 0.5 * std::f64::consts::PI * 3.0;
+        assert!((top(&h) - 2.0).abs() < 1e-6, "{}", top(&h));
+        assert!((far(&h) - (100.0 + ba + 16.0)).abs() < 1e-6, "{}", far(&h));
+        let fp = match &h.app.flat.result {
+            Some(Ok(fp)) => fp.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(fp.bends.len(), 1);
+
+        let dir = std::env::temp_dir().join(format!("anvil-flat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let dxf = dir.join("flat.dxf");
+        h.app.queue_file_dialog(Some(dxf.clone()));
+        h.app.run_builtin(&h.ctx.clone(), "Export Flat Pattern DXF").expect("export");
+        let f = anvil_drawing::dxf::read_dxf(&std::fs::read_to_string(&dxf).expect("written")).expect("dxf");
+        assert_eq!(f.entities.iter().filter(|e| e.layer() == "BEND_UP").count(), 1);
+        assert_eq!(f.entities.iter().filter(|e| e.layer() == "OUTLINE").count(), 4);
+        let csv = dir.join("bends.csv");
+        h.app.queue_file_dialog(Some(csv.clone()));
+        h.app.run_builtin(&h.ctx.clone(), "Export Bend Table").expect("export");
+        let text = std::fs::read_to_string(&csv).expect("written");
+        assert!(text.contains("B1,UP,90,2,0.5,4.7124,Flange1"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        h.app.run_builtin(&h.ctx.clone(), "Flat Pattern").expect("runs");
+        h.step(vec![]);
+        assert!((top(&h) - 20.0).abs() < 1e-6);
+        assert!(h.app.flat.result.is_none());
     }
 
     /// A fillet too large for some of its edges marks those edges while it is edited,

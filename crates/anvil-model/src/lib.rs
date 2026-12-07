@@ -16,6 +16,7 @@ pub mod exact;
 mod extrude;
 pub mod failure;
 pub mod fastener_boss;
+pub mod flat_pattern;
 pub mod hole;
 pub mod interference;
 pub mod kernel;

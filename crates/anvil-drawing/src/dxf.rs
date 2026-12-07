@@ -64,24 +64,24 @@ fn num(v: f64) -> String {
     s
 }
 
-struct Out(String);
+pub(crate) struct Out(pub(crate) String);
 
 impl Out {
-    fn pair(&mut self, code: i32, value: &str) {
+    pub(crate) fn pair(&mut self, code: i32, value: &str) {
         let _ = write!(self.0, "{code:>3}\r\n{value}\r\n");
     }
-    fn f(&mut self, code: i32, v: f64) {
+    pub(crate) fn f(&mut self, code: i32, v: f64) {
         self.pair(code, &num(v));
     }
-    fn i(&mut self, code: i32, v: i32) {
+    pub(crate) fn i(&mut self, code: i32, v: i32) {
         self.pair(code, &v.to_string());
     }
-    fn point(&mut self, base: i32, p: DVec2) {
+    pub(crate) fn point(&mut self, base: i32, p: DVec2) {
         self.f(base, p.x);
         self.f(base + 10, p.y);
         self.f(base + 20, 0.0);
     }
-    fn start(&mut self, kind: &str, layer: &str) {
+    pub(crate) fn start(&mut self, kind: &str, layer: &str) {
         self.pair(0, kind);
         self.pair(8, layer);
     }
@@ -121,7 +121,7 @@ fn circular(c: DVec2, u: DVec2, v: DVec2, t0: f64, t1: f64) -> Option<(DVec2, f6
     Some((c, r, start, sweep))
 }
 
-fn polyline(o: &mut Out, layer: &str, pts: &[DVec2]) {
+pub(crate) fn polyline(o: &mut Out, layer: &str, pts: &[DVec2]) {
     if pts.len() < 2 {
         return;
     }
@@ -189,9 +189,9 @@ fn text(o: &mut Out, layer: &str, n: &Note) {
     }
 }
 
-/// The sheet as R12 ASCII DXF.
-pub fn write_dxf(pic: &SheetPicture) -> String {
-    let mut o = Out(String::new());
+/// The header, linetypes, `layers` and text style of an R12 file whose drawing spans
+/// `min` to `max`, leaving `o` ready for the entities section.
+pub(crate) fn begin(o: &mut Out, min: DVec2, max: DVec2, layers: &[(&str, &str)]) {
     o.pair(0, "SECTION");
     o.pair(2, "HEADER");
     o.pair(9, "$ACADVER");
@@ -201,15 +201,15 @@ pub fn write_dxf(pic: &SheetPicture) -> String {
     o.pair(9, "$MEASUREMENT");
     o.i(70, 1);
     o.pair(9, "$EXTMIN");
-    o.point(10, DVec2::ZERO);
+    o.point(10, min);
     o.pair(9, "$EXTMAX");
-    o.point(10, DVec2::new(pic.width, pic.height));
+    o.point(10, max);
     o.pair(9, "$LIMMIN");
-    o.f(10, 0.0);
-    o.f(20, 0.0);
+    o.f(10, min.x);
+    o.f(20, min.y);
     o.pair(9, "$LIMMAX");
-    o.f(10, pic.width);
-    o.f(20, pic.height);
+    o.f(10, max.x);
+    o.f(20, max.y);
     o.pair(0, "ENDSEC");
 
     o.pair(0, "SECTION");
@@ -247,8 +247,8 @@ pub fn write_dxf(pic: &SheetPicture) -> String {
     o.pair(0, "ENDTAB");
     o.pair(0, "TABLE");
     o.pair(2, "LAYER");
-    o.i(70, LAYERS.len() as i32);
-    for (name, ltype) in LAYERS {
+    o.i(70, layers.len() as i32);
+    for &(name, ltype) in layers {
         o.pair(0, "LAYER");
         o.pair(2, name);
         o.i(70, 0);
@@ -272,7 +272,12 @@ pub fn write_dxf(pic: &SheetPicture) -> String {
     o.pair(4, "");
     o.pair(0, "ENDTAB");
     o.pair(0, "ENDSEC");
+}
 
+/// The sheet as R12 ASCII DXF.
+pub fn write_dxf(pic: &SheetPicture) -> String {
+    let mut o = Out(String::new());
+    begin(&mut o, DVec2::ZERO, DVec2::new(pic.width, pic.height), &LAYERS);
     o.pair(0, "SECTION");
     o.pair(2, "ENTITIES");
     for s in &pic.strokes {

@@ -1,8 +1,8 @@
-# Sheet metal: parameters, base flange, flange and hem
+# Sheet metal: parameters, base flange, flange, hem and flat pattern
 
-What AnvilCAD's first sheet-metal features should do, and how it was worked out. Issue #91.
-The flat pattern (unfold, refold, DXF) is issue #92 and is not covered here, except for the
-bend allowance that it will use. The design-for-manufacturing checks that already exist
+What AnvilCAD's sheet-metal features should do, and how it was worked out. Issue #91 covers
+the parameters, Base Flange, Flange and Hem; issue #92 the flat pattern, its DXF and bend
+table, and unfolding and refolding (see "Flat pattern" at the end). The design-for-manufacturing checks that already exist
 for sheet metal are in `crates/anvil-model/src/dfm.rs`.
 
 ## How this was studied
@@ -270,4 +270,142 @@ Relief types and relief cuts, bend tables and the bend allowance, bend deduction
 calculation-table types, gauge tables, parameters linked to the material, several edges per
 flange or hem with mitred corners, partial-length flanges, up-to-vertex and up-to-edge
 lengths, tangent-bend lengths, the bend-from-virtual-sharp and tangent-to-bend positions,
-flanges on curved edges, per-feature bend allowance, and the flat pattern (#92).
+flanges on curved edges, per-feature bend allowance. The flat pattern (#92) follows.
+
+# Flat pattern (issue #92)
+
+## How this was studied
+
+As for #91: REA (rea-agents 7.0.0, run with `npx`) captured published SOLIDWORKS help pages
+with its browser scenario command and the scenario shown above, on 2026-12-06, after a web
+search of help.solidworks.com. No SOLIDWORKS software, installer, library, binary or file was
+used, and none is installed on the machine. Every capture reported `complete` for each step.
+
+| Source | Version (page footer) | REA Evidence |
+|---|---|---|
+| Flat-Pattern PropertyManager, <https://help.solidworks.com/2022/english/SolidWorks/sldworks/r_flat_pattern_propertymanager.htm> | 2022 SP05 | `ev_70c892e32a58c7fd438b36567836fe9f569152f9e2d880a46c84c9fac43c1326` |
+| Unfold/Fold, <https://help.solidworks.com/2017/English/SolidWorks/sldworks/HIDD_FEAT_SM_FOLD_UP_DOWN.htm> | 2017 SP05 | `ev_d1b4323afea2c4db0982d70a3085d77e0b6e74dfed4b2f2c04fdfbf256b768d6` |
+| Cutting Across Sheet Metal Bends, <https://help.solidworks.com/2019/english/SolidWorks/sldworks/t_Cutting_Across_Sheet_Metal_Bends.htm> | 2019 SP05 | `ev_1e2cffecde9462a5478f0a197dc392383fdda1f8d98ce2979f9df423208ed0e9` |
+| Exporting Sheet Metal Parts to DXF or DWG Files, <https://help.solidworks.com/2019/english/SolidWorks/sldworks/c_exporting_to_dxf_or_dwg_files.htm> | 2019 SP05 | `ev_6b8a273b2070c430dc368b1126ac678e24f414ae39898d138136cad8df3020a1` |
+| Saving Sheet Metal Flat Patterns as DXF Files, <https://help.solidworks.com/2020/English/SolidWorks/sldworks/t_Saving_Sheet_Metal_Flat_Patterns_DXF_Files.htm> | 2020 SP05 | `ev_91873636f0484c8d57242e0f663562b00e1d14eff320feb5707255b2b5ae8981` |
+| Exporting Bend Line Directions, <https://help.solidworks.com/2012/english/solidworks/sldworks/c_mapping_bend_directions_when_exporting_to_dxf_dwg_files.htm> | 2012 SP05 | `ev_c1af161ca5977f04c4d6816052e270078de3780fdbdc61ff0dd8adb1a5ce27c6` |
+| Bend Tables, <https://help.solidworks.com/2017/english/Solidworks/sldworks/c_Bend_Tables.htm> | 2017 SP05 | `ev_ee8277faf7f1235d125d1193226e76848988f671cabc687665a175661caebdd9` |
+| Sheet Metal Bend Line Notes, <https://help.solidworks.com/2017/english/SolidWorks/sldworks/c_Sheet_Metal_Bend_Line_Notes.htm> | 2017 SP05 | `ev_96e2e2fde4316615168c634137ff551176afc826247bb10d500369745428fa18` |
+| Flattening Sheet Metal Bends, <https://help.solidworks.com/2022/English/SolidWorks/Sldworks/t_Flattening_Sheet_Metal_Bends.htm> | 2022 SP05 | `ev_24626542d2d2cbca5f317defb7a0748134206414ec822d30dc757b3b874a0dc0` |
+
+The findings paraphrase the pages; nothing was copied. Their pictures were not available.
+
+## What the published documentation says
+
+Observed:
+
+- **Flat pattern.** A sheet-metal part has a flat-pattern item at the end of its tree.
+  Unsuppressing it, or a Flatten command, shows the whole part flat; suppressing it folds the
+  part again. Bend lines are shown by default with the flat pattern and can be hidden
+  (Flattening Sheet Metal Bends).
+- The flat pattern has a **fixed face**, a face that does not move (Flat-Pattern
+  PropertyManager). Options there merge coplanar faces so no lines show in bend regions,
+  keep scribed faces, simplify curved edges, show corner-relief slits, set corner options and
+  a grain direction (Flat-Pattern PropertyManager).
+- Corner treatments are applied only when the whole part is flattened, so the flat pattern
+  can differ from the same part unfolded with Unfold (Flattening Sheet Metal Bends).
+- **Unfold and Fold** are features that flatten, and bend again, one, several or all bends,
+  each about a fixed face (a planar face or a straight edge). Their intended use is a cut
+  across a bend: Unfold the bend, cut across it, then Fold it again (Unfold/Fold; Cutting
+  Across Sheet Metal Bends).
+- **DXF.** The flat pattern can be written to DXF from the part, without flattening it or
+  making a drawing, for punch-press and laser-cutting software; bend lines can be left out
+  (Exporting...; Saving...). Up and down bend lines can be put on separate layers by a
+  mapping set at export (Exporting Bend Line Directions).
+- **Bend table.** In a drawing's flat-pattern view, a bend table lists each bend's tag,
+  direction, angle and inner radius (Bend Tables). Bend-line notes give the same per bend
+  and update when the bend's angle, direction or radius changes (Sheet Metal Bend Line
+  Notes). Flipping the view or choosing the opposite fixed face swaps UP and DOWN (from the
+  same page's search summary; the captured page itself lists the controls without saying
+  so).
+
+## Silent or ambiguous
+
+- **Where a bend line lies** in the bend region (start, centre or end), and whether bend
+  region edges are drawn too, is not said.
+- **What makes a bend UP or DOWN** is not defined beyond its dependence on the side viewed.
+- **The DXF's layers, entity types and units** are not given; the layer names come from a
+  mapping the user sets.
+- **A closed hem's flat length** (inside radius 0) is not given.
+- **What a bend table is when not in a drawing**, and whether it can be exported as a file,
+  is not said.
+- Whether DXF output has exact arcs and circles or splines is not said.
+
+## AnvilCAD's design
+
+Inferences and choices, not from the sources.
+
+### Developed length
+
+Every bend of inside radius R through A (radians) takes BA = A (R + K T) of flat sheet, the
+K-factor formula above, with the part's K-factor. A closed hem's fold has R = 0, so takes
+A K T = pi K T. Flat lengths therefore match the closed forms exactly:
+
+- A flange with straight part s (see "Flange") adds BA + s past where its bend starts, and the
+  sheet is trimmed back to where the bend starts, so the flat length across a plate of
+  length P with a square flange at outside face on the edge is
+  P - (R + T) + (pi / 2)(R + K T) + s.
+- An open base flange's flat length is the sum of its straight parts and its bends' BA.
+- A teardrop's run is measured along the neutral sheet, from the end of its bend to where
+  the neutral sheet meets the face it rests on.
+
+### Flat pattern
+
+**Flat Pattern** is a command on the Sheet Metal tab that shows or hides the part flattened.
+It is a view, not a feature: hiding it leaves the part exactly as it was, and it is
+recomputed whenever the part changes. The fixed face is on the first base flange: for a
+plate, its face on the sketch normal's side, so the flat pattern lies where the plate is; for
+a bent profile, the face of its first wall that the sketch line runs along. Picking another
+fixed face is left for later. While a feature or sketch is being edited, the folded part
+shows.
+
+- The flat pattern has the outline of the sheet, its holes, and a **bend line** at the
+  centre of each bend region, across the sheet's full width.
+- **UP** means the bend lifts the sheet beyond it towards a viewer looking at the flat
+  pattern from the fixed side; DOWN the other way.
+- Cuts and holes made after the bends (Cut, Hole and the like) are carried into the flat
+  pattern when they pass square through a flat wall of the sheet. A cut that reaches into a
+  bend, a cut at an angle to the sheet, or added material that is not sheet makes the flat
+  pattern fail and say which: unrolling cuts across bends needs Unfold and Fold.
+- The flat pattern needs one sheet: a part with several base flanges, or a base flange of
+  several open profiles, says so. Base flanges whose sketch arcs meet their neighbouring
+  lines at a corner rather than tangent say so too.
+- Corner treatments, reliefs, merging options and grain direction are left for later.
+
+### DXF and bend table
+
+**Export Flat Pattern DXF** (the Export DXF button in the Flat Pattern group) writes the flat pattern as AutoCAD R12 ASCII DXF (as the drawing
+exporter does), in millimetres, one unit per millimetre, with the fixed side facing the
+viewer:
+
+- layer `OUTLINE`: the outline and holes, as exact `LINE`, `ARC` and `CIRCLE` entities;
+  ellipses and splines from a base flange sketch as `POLYLINE`s within 0.01 mm, since R12
+  has neither;
+- layers `BEND_UP` and `BEND_DOWN`: one `LINE` per bend line, on a `DASHED` linetype.
+
+**Export Bend Table** (the Bend Table button) writes CSV, one row per bend in tree order: tag (B1, B2...),
+direction (UP or DOWN), angle in degrees, inner radius, K-factor, bend allowance, and the
+feature the bend belongs to. The same table shows in the Flat Pattern panel.
+
+### Unfold and Fold
+
+Unfold and Fold as features in the tree are part of #92 but are left to a later change. Until
+then the flat pattern refuses cuts across bends with a message saying so.
+
+## Testable statements (flat pattern)
+
+- A plate base flange's flat pattern is its sketch outline, with area W H.
+- An L-shaped open base flange with straight parts a' and b' and depth D flattens to a
+  rectangle (a' + b' + (pi / 2)(R + K T)) x D.
+- A square flange at the edge (bend at the edge) on a LEN x W plate flattens to
+  (LEN + (pi / 2)(R + K T) + s) x W, s = L - (R + T), with one bend line at
+  LEN + (pi / 4)(R + K T).
+- A closed hem at the edge adds pi K T + s.
+- These hold for several T, R and K.
+- The DXF read back has one `LINE` per straight edge of the outline, a `CIRCLE` per round
+  hole, and one line per bend on `BEND_UP` or `BEND_DOWN`.
