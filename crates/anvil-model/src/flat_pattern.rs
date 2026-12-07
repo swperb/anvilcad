@@ -527,10 +527,16 @@ impl FlatPattern {
             "Tag,Direction,Angle (deg),Inside radius (mm),K-factor,Bend allowance (mm),Feature\r\n",
         );
         for b in &self.bends {
-            let feature = if b.feature.contains([',', '"', '\n', '\r']) {
-                format!("\"{}\"", b.feature.replace('"', "\"\""))
+            // A name a spreadsheet would read as a formula is kept as text.
+            let name = if b.feature.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                format!("'{}", b.feature)
             } else {
                 b.feature.clone()
+            };
+            let feature = if name.contains([',', '"', '\n', '\r']) {
+                format!("\"{}\"", name.replace('"', "\"\""))
+            } else {
+                name
             };
             let _ = write!(
                 s,
@@ -931,6 +937,35 @@ mod tests {
         // A short piece against a long side leaves the rest of the long side.
         let net = net_lines(&[(p(0., 0.), p(3., 0.)), (p(2., 0.), p(1., 0.))]);
         assert_eq!(net, vec![(p(0., 0.), p(1., 0.)), (p(2., 0.), p(3., 0.))]);
+    }
+
+    #[test]
+    fn bend_table_names_cannot_become_formulas() {
+        let bend = |feature: &str| BendLine {
+            tag: "B1".into(),
+            a: DVec2::ZERO,
+            b: DVec2::X,
+            up: true,
+            angle: 90.0,
+            radius: 2.0,
+            allowance: 3.0,
+            feature: feature.into(),
+        };
+        let fp = FlatPattern {
+            thickness: 1.0,
+            k_factor: 0.5,
+            pieces: Vec::new(),
+            to_world: Motion::world(),
+            outline: Vec::new(),
+            bends: vec![bend("=SUM(A1)"), bend("Flange, \"big\"")],
+            area: 0.0,
+            min: DVec2::ZERO,
+            max: DVec2::ZERO,
+        };
+        let csv = fp.bend_table_csv();
+        let rows: Vec<&str> = csv.lines().collect();
+        assert_eq!(rows[1], "B1,UP,90,2,0.5,3,'=SUM(A1)");
+        assert_eq!(rows[2], "B1,UP,90,2,0.5,3,\"Flange, \"\"big\"\"\"");
     }
 
     #[test]
