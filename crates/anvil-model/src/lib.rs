@@ -31,6 +31,7 @@ mod revolve;
 pub mod rib;
 pub mod section;
 pub mod sheet_metal;
+pub mod snap_hook;
 pub mod step;
 pub mod sweep;
 pub mod thin;
@@ -59,6 +60,7 @@ pub use sheet_metal::{
     BaseFlangeFeature, FlangeFeature, FlangePosition, HemFeature, HemKind, HemPosition, LengthFrom, Sheet,
     SheetMetal,
 };
+pub use snap_hook::SnapHookFeature;
 pub use sweep::{SweepDirection, SweepFeature};
 
 #[cfg(test)]

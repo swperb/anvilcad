@@ -318,6 +318,8 @@ pub enum Icon {
     Rib,
     /// A fastener boss: a drafted post with a hole, standing on a floor.
     FastenerBoss,
+    /// A snap hook: a tapered arm on a floor, its hook pointing out at the top.
+    SnapHook,
     /// A base flange: a flat plate of sheet.
     BaseFlange,
     /// A flange: a sheet bent up through a round.
@@ -610,6 +612,16 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, ink: Color32,
             poly(&[(3.5, 14.0), (5.0, 3.0), (6.8, 3.0), (6.8, 14.0)], tint, ln);
             poly(&[(9.2, 3.0), (11.0, 3.0), (12.5, 14.0), (9.2, 14.0)], tint, ln);
             path(&[(6.8, 3.0), (6.8, 10.0), (9.2, 10.0), (9.2, 3.0)], hi);
+        }
+        Icon::SnapHook => {
+            // A tapered arm in section on a floor, the hook out to the right with its ramp.
+            line((1.0, 14.0), (15.0, 14.0), ln);
+            poly(
+                &[(5.0, 14.0), (8.5, 14.0), (8.5, 5.5), (12.0, 5.5), (12.0, 4.0), (8.5, 1.5), (6.5, 1.5)],
+                tint,
+                ln,
+            );
+            line((8.5, 5.5), (12.0, 5.5), hi);
         }
         Icon::BaseFlange => {
             // A plate seen from above and in front, its thickness below.

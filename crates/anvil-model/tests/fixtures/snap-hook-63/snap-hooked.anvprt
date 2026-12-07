@@ -1,0 +1,417 @@
+{
+  "format": "anvil-part",
+  "format_version": 1,
+  "material": {
+    "name": "ABS",
+    "density": 1.04,
+    "class": "Plastic",
+    "yield_strength": 40.0,
+    "tensile_strength": 44.0,
+    "elastic_modulus": 2.2,
+    "thermal_conductivity": 0.17,
+    "min_wall": 1.5,
+    "min_bend_ratio": null
+  },
+  "custom_properties": [
+    {
+      "name": "Description",
+      "kind": "Text",
+      "value": "Fixture: snap hooks on a lid"
+    },
+    {
+      "name": "PartNo",
+      "kind": "Text",
+      "value": ""
+    },
+    {
+      "name": "Revision",
+      "kind": "Text",
+      "value": ""
+    },
+    {
+      "name": "DrawnBy",
+      "kind": "Text",
+      "value": ""
+    },
+    {
+      "name": "Finish",
+      "kind": "Text",
+      "value": ""
+    }
+  ],
+  "variables": [
+    {
+      "name": "arm",
+      "expr": "12",
+      "comment": ""
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "Sketch1",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": "Front",
+          "sketch": {
+            "points": [
+              {
+                "x": 0.0,
+                "y": 0.0
+              },
+              {
+                "x": 0.0,
+                "y": 0.0
+              },
+              {
+                "x": 80.0,
+                "y": 0.0
+              },
+              {
+                "x": 80.0,
+                "y": 50.0
+              },
+              {
+                "x": 0.0,
+                "y": 50.0
+              }
+            ],
+            "entities": [
+              {
+                "geom": {
+                  "Line": {
+                    "a": 1,
+                    "b": 2
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 2,
+                    "b": 3
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 3,
+                    "b": 4
+                  }
+                },
+                "construction": false
+              },
+              {
+                "geom": {
+                  "Line": {
+                    "a": 4,
+                    "b": 1
+                  }
+                },
+                "construction": false
+              }
+            ],
+            "constraints": [
+              {
+                "Fix": {
+                  "p": 0,
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              },
+              {
+                "Horizontal": {
+                  "line": 0
+                }
+              },
+              {
+                "Vertical": {
+                  "line": 1
+                }
+              },
+              {
+                "Horizontal": {
+                  "line": 2
+                }
+              },
+              {
+                "Vertical": {
+                  "line": 3
+                }
+              }
+            ]
+          },
+          "driven": []
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Boss-Extrude1",
+      "suppressed": false,
+      "kind": {
+        "Extrude": {
+          "sketch": 1,
+          "end": "Blind",
+          "depth": {
+            "Value": 2.0
+          },
+          "reverse": false,
+          "op": "Boss",
+          "start_flip": false,
+          "flip_side": false,
+          "merge": true
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Plane1",
+      "suppressed": false,
+      "kind": {
+        "Plane": {
+          "base": "Front",
+          "offset": {
+            "Value": 2.0
+          },
+          "flip": false,
+          "kind": "Offset",
+          "flip_normal": false
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Sketch2",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "Feature": 3
+          },
+          "sketch": {
+            "points": [
+              {
+                "x": 0.0,
+                "y": 0.0
+              },
+              {
+                "x": 6.0,
+                "y": 25.0
+              }
+            ],
+            "entities": [],
+            "constraints": [
+              {
+                "Fix": {
+                  "p": 0,
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            ]
+          },
+          "driven": []
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Snap-Hook1",
+      "suppressed": false,
+      "kind": {
+        "SnapHook": {
+          "sketch": 4,
+          "direction": {
+            "Value": 180.0
+          },
+          "length": {
+            "Expr": "arm"
+          },
+          "root_thickness": {
+            "Value": 1.6
+          },
+          "tip_thickness": {
+            "Value": 0.8
+          },
+          "width": {
+            "Value": 5.0
+          },
+          "overhang": {
+            "Value": 1.0
+          },
+          "insertion_angle": {
+            "Value": 30.0
+          },
+          "retention_angle": {
+            "Value": 90.0
+          },
+          "lip": {
+            "Value": 0.5
+          },
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Sketch3",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "Feature": 3
+          },
+          "sketch": {
+            "points": [
+              {
+                "x": 0.0,
+                "y": 0.0
+              },
+              {
+                "x": 74.0,
+                "y": 25.0
+              }
+            ],
+            "entities": [],
+            "constraints": [
+              {
+                "Fix": {
+                  "p": 0,
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            ]
+          },
+          "driven": []
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Snap-Hook2",
+      "suppressed": false,
+      "kind": {
+        "SnapHook": {
+          "sketch": 6,
+          "direction": {
+            "Value": 0.0
+          },
+          "length": {
+            "Expr": "arm"
+          },
+          "root_thickness": {
+            "Value": 1.6
+          },
+          "tip_thickness": {
+            "Value": 0.8
+          },
+          "width": {
+            "Value": 5.0
+          },
+          "overhang": {
+            "Value": 1.0
+          },
+          "insertion_angle": {
+            "Value": 30.0
+          },
+          "retention_angle": {
+            "Value": 90.0
+          },
+          "lip": {
+            "Value": 0.5
+          },
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "Sketch4",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "Feature": 3
+          },
+          "sketch": {
+            "points": [
+              {
+                "x": 0.0,
+                "y": 0.0
+              },
+              {
+                "x": 40.0,
+                "y": 44.0
+              }
+            ],
+            "entities": [],
+            "constraints": [
+              {
+                "Fix": {
+                  "p": 0,
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            ]
+          },
+          "driven": []
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Snap-Hook3",
+      "suppressed": false,
+      "kind": {
+        "SnapHook": {
+          "sketch": 8,
+          "direction": {
+            "Value": 90.0
+          },
+          "length": {
+            "Value": 12.0
+          },
+          "root_thickness": {
+            "Value": 1.6
+          },
+          "tip_thickness": {
+            "Value": 0.8
+          },
+          "width": {
+            "Value": 8.0
+          },
+          "overhang": {
+            "Value": 1.0
+          },
+          "insertion_angle": {
+            "Value": 30.0
+          },
+          "retention_angle": {
+            "Value": 45.0
+          },
+          "lip": {
+            "Value": 0.5
+          },
+          "reverse": false
+        }
+      }
+    }
+  ],
+  "next_id": 10,
+  "rollback": null,
+  "configurations": [
+    {
+      "id": 1,
+      "name": "Default",
+      "suppress_new_features": false
+    }
+  ],
+  "active_configuration": 1
+}

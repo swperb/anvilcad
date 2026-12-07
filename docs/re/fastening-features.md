@@ -7,6 +7,9 @@ SOLIDWORKS users know the equivalent as the mounting boss, one of its "fastening
 features", so AnvilCAD follows its published behaviour where that makes sense and uses its
 own name for the feature.
 
+Snap hooks, another of the fastening features, have their own specification in
+[snap-hooks.md](snap-hooks.md).
+
 This specification was written before the implementation, to be implemented from. The
 implementation is in `crates/anvil-model/src/fastener_boss.rs` (feature, section, insert
 table), `crates/anvil-model/src/rebuild.rs` (building it) and `crates/anvil-app/src/app.rs`

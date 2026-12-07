@@ -1,0 +1,27 @@
+{
+  "active_configuration": "Default",
+  "configurations": [
+    {
+      "bbox_max": [
+        80.0,
+        50.0,
+        17.23205080756888
+      ],
+      "bbox_min": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "bodies": 1,
+      "faces": 33,
+      "name": "Default",
+      "surface_area": 9160.480087182834,
+      "volume": 8326.329988897105
+    }
+  ],
+  "format": "anvil-part",
+  "format_version": 1,
+  "recorded_by": "d07938a + snap hook (#63), cargo test fixture_generator",
+  "resaves_unchanged": true,
+  "saved_by": "d07938a + snap hook (#63), cargo test fixture_generator"
+}

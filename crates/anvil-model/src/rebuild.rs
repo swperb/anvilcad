@@ -468,6 +468,7 @@ impl Document {
             FeatureKind::Combine(c) => self.rebuild_combine(id, &c, st)?,
             FeatureKind::Rib(r) => self.rebuild_rib(id, &r, st)?,
             FeatureKind::FastenerBoss(b) => self.rebuild_fastener_boss(id, &b, st)?,
+            FeatureKind::SnapHook(h) => self.rebuild_snap_hook(id, &h, st)?,
             FeatureKind::BaseFlange(b) => self.rebuild_base_flange(id, &b, st)?,
             FeatureKind::Flange(f) => self.rebuild_flange(id, &f, st)?,
             FeatureKind::Hem(h) => self.rebuild_hem(id, &h, st)?,

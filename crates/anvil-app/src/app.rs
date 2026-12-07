@@ -7,7 +7,7 @@ use crate::sketcher::{self, OverDefine, SkSel, SketchSession, Tool};
 use crate::theme::{self, Icon, Palette, RowLook};
 use anvil_kernel::{EdgeRef, FaceId, Mesh, ModelEdge, Vec2, Vec3};
 use anvil_model::*;
-use anvil_model::{fastener_boss, hole, measure};
+use anvil_model::{fastener_boss, hole, measure, snap_hook};
 use eframe::egui::{self, Color32, Key, Modifiers, RichText, Sense, Stroke};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -913,6 +913,7 @@ impl AnvilApp {
                 }
                 FeatureKind::Hole(h) => bufs = hole_bufs(h),
                 FeatureKind::FastenerBoss(b) => bufs = boss_bufs(b),
+                FeatureKind::SnapHook(h) => bufs = hook_bufs(h),
                 _ => {}
             }
         }
@@ -1448,6 +1449,49 @@ impl AnvilApp {
         self.open_editor(id, before, true);
     }
 
+    /// Snap hooks go at the points of a sketch, like fastener bosses: the selected (or
+    /// open) sketch, or a new sketch on the selected flat face with one point where it was
+    /// clicked, the hook pointing out over the nearer edge. See `docs/re/snap-hooks.md`.
+    fn cmd_snap_hook(&mut self) {
+        let title = "Snap Hook";
+        if let Some(sk) = self.target_sketch() {
+            let has_points = self.doc.sketch(sk).is_some_and(|s| !hole::positions(&s.sketch).is_empty());
+            if !has_points {
+                self.message = Some((
+                    title.into(),
+                    "Hooks go at the sketch's points. Add points with the Point tool, then click Snap Hook."
+                        .into(),
+                ));
+                return;
+            }
+            self.begin_feature(|_, sk| Some(FeatureKind::SnapHook(SnapHookFeature::new(sk, 0.0))));
+            return;
+        }
+        let face = match self.selection {
+            Selection::Face(f) => self.state.body.planar_face_frame(f).map(|fr| (f, fr)),
+            _ => None,
+        };
+        let Some((face, frame)) = face else {
+            self.message = Some((
+                title.into(),
+                "Select the flat face the hook stands on, near the edge it should hook over, or a sketch with points, then click Snap Hook."
+                    .into(),
+            ));
+            return;
+        };
+        let before = self.doc.clone();
+        let mut sf = SketchFeature::new(PlaneRef::Face(face));
+        let middle = frame.to_local(face_centroid(&self.state.body, face));
+        let at = match self.face_click {
+            Some((f, p)) if f == face => frame.to_local(p),
+            _ => middle,
+        };
+        sf.sketch.add_point(at);
+        let sk = self.doc.add_feature(FeatureKind::Sketch(sf));
+        let id = self.doc.add_feature(FeatureKind::SnapHook(SnapHookFeature::new(sk, outward(middle, at))));
+        self.open_editor(id, before, true);
+    }
+
     fn cmd_plane(&mut self) {
         if let Some(p) = self.selected_plane() {
             self.create_ref_plane(p);
@@ -1809,6 +1853,12 @@ impl AnvilApp {
                         .clicked()
                     {
                         self.cmd_fastener_boss();
+                    }
+                    if theme::command_button(ui, Icon::SnapHook, "Snap Hook", None)
+                        .on_hover_text("A snap-fit hook on a face, with its root strain checked")
+                        .clicked()
+                    {
+                        self.cmd_snap_hook();
                     }
                     if let Some(i) = command_menu(
                         ui,
@@ -2269,8 +2319,13 @@ impl AnvilApp {
                     Some(FeatureKind::FastenerBoss(b)) => {
                         self.doc.sketch(b.sketch).map_or(0, |s| hole::positions(&s.sketch).len())
                     }
+                    Some(FeatureKind::SnapHook(h)) => {
+                        self.doc.sketch(h.sketch).map_or(0, |s| hole::positions(&s.sketch).len())
+                    }
                     _ => 0,
                 };
+                // The part's material, which a snap hook's strain is checked against.
+                let part_material = self.doc.material.clone();
                 let mut edit_positions = false;
                 // The part's sheet-metal parameters, which the Base Flange panel edits.
                 let mut sheet_params = self.doc.sheet_metal.clone();
@@ -2686,6 +2741,17 @@ impl AnvilApp {
                         changed |=
                             boss_editor(ui, b, bufs, &vars, hole_points, &mut edit_positions, sel_plane);
                     }
+                    FeatureKind::SnapHook(h) => {
+                        changed |= hook_editor(
+                            ui,
+                            h,
+                            bufs,
+                            &vars,
+                            hole_points,
+                            &mut edit_positions,
+                            part_material.as_ref(),
+                        );
+                    }
                     FeatureKind::Sketch(_) => {}
                     FeatureKind::Mirror(m) => {
                         ui.label(format!("Mirror plane: {}", m.plane.label()));
@@ -2975,6 +3041,7 @@ impl AnvilApp {
                     let sketch = match self.doc.feature(id).map(|f| &f.kind) {
                         Some(FeatureKind::Hole(h)) => Some(h.sketch),
                         Some(FeatureKind::FastenerBoss(b)) => Some(b.sketch),
+                        Some(FeatureKind::SnapHook(h)) => Some(h.sketch),
                         _ => None,
                     };
                     self.finish_editor(true);
@@ -4814,6 +4881,7 @@ fn kind_name(k: &FeatureKind) -> &'static str {
         FeatureKind::Combine(_) => "Combine",
         FeatureKind::Rib(_) => "Rib",
         FeatureKind::FastenerBoss(_) => "FastenerBoss",
+        FeatureKind::SnapHook(_) => "SnapHook",
         FeatureKind::BaseFlange(_) => "BaseFlange",
         FeatureKind::Flange(_) => "Flange",
         FeatureKind::Hem(_) => "Hem",
@@ -4848,6 +4916,7 @@ fn icon(k: &FeatureKind) -> Icon {
         FeatureKind::Loft(_) => Icon::Loft,
         FeatureKind::Rib(_) => Icon::Rib,
         FeatureKind::FastenerBoss(_) => Icon::FastenerBoss,
+        FeatureKind::SnapHook(_) => Icon::SnapHook,
         FeatureKind::BaseFlange(_) => Icon::BaseFlange,
         FeatureKind::Flange(_) => Icon::Flange,
         FeatureKind::Hem(_) => Icon::Hem,
@@ -5529,6 +5598,101 @@ fn boss_editor(
     changed || typed || resized
 }
 
+/// The way a hook placed at `at` points, degrees in its sketch: along whichever sketch
+/// axis runs most nearly from the face's `middle` to `at`, so it hooks over the nearer
+/// edge. 0 when `at` is the middle.
+fn outward(middle: Vec2, at: Vec2) -> f64 {
+    let d = at - middle;
+    if d.length() < 1e-9 {
+        0.0
+    } else if d.x.abs() >= d.y.abs() {
+        if d.x >= 0.0 {
+            0.0
+        } else {
+            180.0
+        }
+    } else if d.y >= 0.0 {
+        90.0
+    } else {
+        270.0
+    }
+}
+
+/// Text buffers for the snap hook editor's dimension fields.
+fn hook_bufs(h: &SnapHookFeature) -> HashMap<&'static str, String> {
+    let mut m = HashMap::new();
+    m.insert("direction", h.direction.text());
+    m.insert("length", h.length.text());
+    m.insert("root", h.root_thickness.text());
+    m.insert("tip", h.tip_thickness.text());
+    m.insert("width", h.width.text());
+    m.insert("overhang", h.overhang.text());
+    m.insert("insertion", h.insertion_angle.text());
+    m.insert("retention", h.retention_angle.text());
+    m.insert("lip", h.lip.text());
+    m
+}
+
+/// The snap hook's property panel: its direction, the arm, the hook, and the strain at
+/// the root against the part's material.
+fn hook_editor(
+    ui: &mut egui::Ui,
+    h: &mut SnapHookFeature,
+    bufs: &mut HashMap<&'static str, String>,
+    vars: &std::collections::BTreeMap<String, f64>,
+    points: usize,
+    edit_positions: &mut bool,
+    material: Option<&Material>,
+) -> bool {
+    use snap_hook::StrainVerdict;
+    let mut changed = false;
+    let mut field = |ui: &mut egui::Ui, label: &str, dim: &mut Dim, key: &'static str| {
+        changed |= dim_edit(ui, label, dim, bufs, key, vars);
+    };
+    field(ui, "Direction (deg)", &mut h.direction, "direction");
+    ui.add_space(4.0);
+    field(ui, "Length (mm)", &mut h.length, "length");
+    field(ui, "Root thickness (mm)", &mut h.root_thickness, "root");
+    field(ui, "Tip thickness (mm)", &mut h.tip_thickness, "tip");
+    field(ui, "Width (mm)", &mut h.width, "width");
+    ui.add_space(4.0);
+    field(ui, "Overhang (mm)", &mut h.overhang, "overhang");
+    field(ui, "Insertion angle (deg)", &mut h.insertion_angle, "insertion");
+    field(ui, "Retention angle (deg)", &mut h.retention_angle, "retention");
+    field(ui, "Lip height (mm)", &mut h.lip, "lip");
+    changed |= ui.checkbox(&mut h.reverse, "Reverse direction").changed();
+    ui.weak("A retention angle of 90 holds for good; below 90 the hook can be pulled out again.");
+
+    ui.add_space(4.0);
+    match h.resolve(vars) {
+        Ok(section) => {
+            let check = snap_hook::StrainCheck::new(&section, material);
+            let pal = Palette::of(ui);
+            let color = match check.verdict() {
+                StrainVerdict::Repeated => pal.ok,
+                StrainVerdict::Once => pal.warning,
+                StrainVerdict::TooMuch => pal.error,
+                StrainVerdict::Unknown => ui.visuals().text_color(),
+            };
+            ui.colored_label(color, check.summary());
+            ui.weak("Fillet the root edges: a sharp root gathers stress the strain above leaves out.");
+        }
+        Err(_) => {
+            ui.weak("The strain at the root shows once the hook's dimensions can be built.");
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.label(match points {
+        1 => "1 hook, at the sketch's point.".to_string(),
+        n => format!("{n} hooks, one at each of the sketch's points."),
+    });
+    if ui.button("Edit positions").clicked() {
+        *edit_positions = true;
+    }
+    changed
+}
+
 /// The sketch tools, in the order the sketch panel lists them.
 const SKETCH_TOOLS: [Tool; 38] = [
     Tool::Select,
@@ -5972,6 +6136,63 @@ mod ui_tests {
         h.app.finish_editor(true);
         h.step(vec![]);
         ex
+    }
+
+    #[test]
+    fn snap_hook_on_a_clicked_face_points_out_and_undoes() {
+        let mut h = Harness::new();
+        let ex = block(&mut h);
+        let full = 40.0 * 40.0 * 20.0;
+
+        // Nothing selected: the command says what to pick and adds nothing.
+        h.app.selection = Selection::None;
+        let count = h.app.doc.features.len();
+        h.app.cmd_snap_hook();
+        assert!(h.app.message.as_ref().is_some_and(|(_, m)| m.contains("flat face the hook stands on")));
+        assert_eq!(h.app.doc.features.len(), count);
+        h.app.message = None;
+
+        // Clicked near the top face's -X edge: a default hook there, pointing out over it.
+        let top = FaceId { feature: ex, index: FaceId::END_CAP };
+        h.app.selection = Selection::Face(top);
+        h.app.face_click = Some((top, anvil_kernel::v3(-15.0, 2.0, 20.0)));
+        h.app.cmd_snap_hook();
+        h.step(vec![]);
+        assert!(matches!(h.app.editor, Some(Editor::Feature { .. })), "the hook editor opens");
+        let hook = h.app.doc.features.last().unwrap().id;
+        let Some(FeatureKind::SnapHook(made)) = h.app.doc.feature(hook).map(|f| f.kind.clone()) else {
+            panic!("the last feature is the hook");
+        };
+        assert_eq!(made.direction, Dim::Value(180.0));
+        h.app.finish_editor(true);
+        h.step(vec![]);
+        let st = &h.app.state;
+        assert!(st.errors.is_empty(), "{:?}", st.errors);
+        let section = made.resolve(&Default::default()).unwrap();
+        let v = st.body.mass_properties().volume;
+        assert!((v - (full + section.volume())).abs() < 1e-6, "{v}");
+        let b = st.body.bounds();
+        assert!((b.max.z - (20.0 + section.top())).abs() < 1e-9);
+        assert!((b.min.x + 20.0).abs() < 1e-9, "the hook's tip, at x = -16, stays on the block");
+        assert_eq!(kind_name(&h.app.doc.feature(hook).unwrap().kind), "SnapHook");
+        assert_eq!(h.app.doc.feature(hook).unwrap().name, "Snap-Hook1");
+
+        // Undo takes the hook and its sketch away together.
+        h.app.undo();
+        h.step(vec![]);
+        assert!(h.app.doc.feature(hook).is_none());
+        let v = h.app.state.body.mass_properties().volume;
+        assert!((v - full).abs() / full < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn hooks_point_out_over_the_nearer_edge() {
+        let m = v2(0.0, 0.0);
+        assert_eq!(outward(m, m), 0.0);
+        assert_eq!(outward(m, v2(15.0, -3.0)), 0.0);
+        assert_eq!(outward(m, v2(-15.0, 3.0)), 180.0);
+        assert_eq!(outward(m, v2(2.0, 12.0)), 90.0);
+        assert_eq!(outward(m, v2(2.0, -12.0)), 270.0);
     }
 
     #[test]
