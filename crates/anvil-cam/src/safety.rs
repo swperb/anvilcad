@@ -17,7 +17,8 @@ pub struct SimInputs<'a> {
     pub stock: &'a HeightField,
     /// The finished part's top surface, for gouge and holder checks.
     pub part: Option<&'a HeightField>,
-    /// Depths below this are ignored (mm).
+    /// Depths below this are ignored (mm), and for gouges so is part material less than
+    /// this inside the side of the tool.
     pub tol: f64,
 }
 

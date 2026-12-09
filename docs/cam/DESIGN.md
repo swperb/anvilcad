@@ -106,7 +106,10 @@ in steps of half a cell, lowering the stock under its cutting envelope. It repor
 tool position, the move and the depth: gouges into the part, rapids through stock, links
 that cut, material above the flutes against the shank, and holder contact with stock or
 part. Features narrower than a cell can be missed, so the cell should be well under the tool
-radius (the tests use 0.25 mm).
+radius (the tests use 0.25 mm). Overlaps under the tolerance are ignored, below the tool and,
+for gouges, beside it: a cutter as wide as a keyway touches its walls by design, and the
+faceted part puts a curved wall a few micrometres inside the true one, which is contact,
+not a gouge.
 
 ## Dependencies and licences
 
