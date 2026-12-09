@@ -10,11 +10,13 @@
 //! feature-based CAM systems do: face the stock if it is taller than the part, clear each
 //! recognised pocket adaptively with the largest end mill that fits and finish its walls,
 //! cut a pocket that is a slot as wide as a flat end mill in the library (a keyway) by
-//! ramping that end mill along it, and drill each hole with a matching drill. The rules are deliberately few and are
+//! ramping that end mill along it, and drill each hole with a matching drill, or with a
+//! drill up to [`PLAN_MAX_UNDERSIZE`] smaller when there is none (the plan's notes say
+//! so). The rules are deliberately few and are
 //! listed in `docs/cam/DESIGN.md`.
 
 use crate::adaptive::{AdaptiveParams, AdaptiveReport, adaptive_clear};
-use crate::drill::{DrillParams, drill_holes};
+use crate::drill::{DRILL_FIT, DrillParams, drill_holes};
 use crate::error::{CamError, Result};
 use crate::facing::{FacingParams, facing};
 use crate::features::{HoleFeature, Recognized, recognize};
@@ -54,6 +56,11 @@ pub enum Operation {
 /// How close a flat end mill's diameter must be to a slot's width for the plan to cut the
 /// slot with it in one width (mm).
 pub const SLOT_FIT: f64 = 0.01;
+
+/// The most a drill the plan chooses may be under a hole when no drill of the hole's size
+/// is in the library (mm, about 0.012 in): a 1/2 in drill for a 0.51 in hole, say. The
+/// plan's notes report every hole drilled undersize.
+pub const PLAN_MAX_UNDERSIZE: f64 = 0.3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OperationEntry {
@@ -212,7 +219,7 @@ pub fn plan_operations(
     stock: &Stock,
     safe_z: f64,
 ) -> Result<(Vec<OperationEntry>, Recognized)> {
-    let rec = recognize(part, 0.0)?;
+    let mut rec = recognize(part, 0.0)?;
     let mut ops = Vec::new();
     let cut = |t: u32| -> Result<crate::tool::CuttingData> {
         cutting_data(job.tools.get(t)?, &job.material, job.max_rpm)
@@ -317,10 +324,34 @@ pub fn plan_operations(
     for dia in sizes {
         let holes: Vec<HoleFeature> =
             rec.holes.iter().filter(|h| (h.diameter - dia).abs() < 1e-6).cloned().collect();
-        let Some(t) = job.tools.drill_for(dia, 0.05) else { continue };
+        let n = holes.len();
+        let (t, under) = match job.tools.drill_for(dia, DRILL_FIT) {
+            Some(t) => (t, 0.0),
+            None => match job.tools.largest_drill_under(dia, DRILL_FIT, PLAN_MAX_UNDERSIZE) {
+                Some(t) => {
+                    rec.notes.push(format!(
+                        "no {dia:.2} mm drill in the library: {n} hole(s) drilled {:.2} mm with tool {}, \
+                         {:.3} mm undersize; ream, bore or accept them",
+                        t.diameter,
+                        t.number,
+                        dia - t.diameter
+                    ));
+                    // A nanometre over, so rounding cannot refuse the drill just chosen.
+                    (t, (dia - t.diameter - DRILL_FIT).max(0.0) + 1e-6)
+                }
+                None => {
+                    rec.notes.push(format!(
+                        "no drill within {DRILL_FIT} mm over or {PLAN_MAX_UNDERSIZE} mm under {dia:.2} mm \
+                         in the library: {n} hole(s) left undrilled"
+                    ));
+                    continue;
+                }
+            },
+        };
         let c = cut(t.number)?;
         let mut p = DrillParams::new(c.feed, safe_z);
         p.r_clearance = 2.0;
+        p.max_undersize = under;
         ops.push(OperationEntry {
             name: format!("drill {dia:.2} mm"),
             tool: t.number,

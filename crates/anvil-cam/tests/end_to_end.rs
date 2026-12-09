@@ -231,3 +231,48 @@ fn a_keyway_as_wide_as_an_end_mill_is_ramped_along_with_it() {
     let names: Vec<&str> = ops.iter().map(|o| o.name.as_str()).collect();
     assert_eq!(names, ["pocket 1 clearing", "pocket 1 walls"]);
 }
+
+#[test]
+fn a_hole_without_a_drill_of_its_size_is_drilled_undersize_and_noted() {
+    // A 0.51 in (12.954 mm) through hole in a 2 in tall block; the library has a 1/2 in
+    // (12.7 mm) drill, 0.254 mm under.
+    let base = block(v3(0.0, 0.0, 0.0), v3(60.0, 40.0, 50.8), 1).unwrap();
+    let hole = cylinder(v3(30.0, 20.0, -5.0), 6.477, 60.0, 2).unwrap();
+    let part = base.subtract(&hole);
+    let mut tools = ToolLibrary::default();
+    tools.add(Tool::drill(3, 12.7)).unwrap();
+    tools.add(Tool::drill(4, 6.0)).unwrap();
+    let material = Material::library().into_iter().find(|m| m.name.contains("304")).unwrap();
+    let job = Job { tools, material, max_rpm: 10_000.0, setups: Vec::new() };
+    let stock = Stock { min: v3(0.0, 0.0, 0.0), max: v3(60.0, 40.0, 50.8) };
+    let (ops, rec) = plan_operations(&job, &part, &stock, 60.0).unwrap();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0].tool, 3);
+    assert!(rec.notes.iter().any(|n| n.contains("0.254 mm undersize")), "{:?}", rec.notes);
+    let setup = Setup {
+        name: "top".into(),
+        work_offset: 1,
+        origin: v3(0.0, 0.0, 0.0),
+        stock,
+        safe_z: 60.0,
+        operations: ops,
+    };
+    let out = build_setup(&job, &setup).unwrap();
+    let cycle = out
+        .toolpath
+        .items
+        .iter()
+        .find_map(|it| if let anvil_cam::toolpath::Item::Cycle(c) = it { Some(c.clone()) } else { None })
+        .unwrap();
+    assert_eq!(cycle.points.len(), 1);
+    assert!((cycle.z - (-job.tools.get(3).unwrap().point_length() - 1.0)).abs() < 1e-9, "{}", cycle.z);
+
+    // With only drills far from its size, the hole is left undrilled and the notes say so.
+    let mut tools = ToolLibrary::default();
+    tools.add(Tool::drill(4, 6.0)).unwrap();
+    tools.add(Tool::drill(5, 13.5)).unwrap();
+    let job = Job { tools, ..job };
+    let (ops, rec) = plan_operations(&job, &part, &stock, 60.0).unwrap();
+    assert!(ops.is_empty(), "{ops:?}");
+    assert!(rec.notes.iter().any(|n| n.contains("left undrilled")), "{:?}", rec.notes);
+}

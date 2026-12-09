@@ -390,6 +390,19 @@ impl ToolLibrary {
             .min_by(|a, b| (a.diameter - diameter).abs().total_cmp(&(b.diameter - diameter).abs()))
     }
 
+    /// The largest drill no larger than `diameter` + `fit` and no smaller than `diameter`
+    /// less `fit` and `max_under`.
+    pub fn largest_drill_under(&self, diameter: f64, fit: f64, max_under: f64) -> Option<&Tool> {
+        self.tools
+            .iter()
+            .filter(|t| {
+                matches!(t.shape, ToolShape::Drill { .. })
+                    && t.diameter <= diameter + fit
+                    && t.diameter >= diameter - fit - max_under
+            })
+            .max_by(|a, b| a.diameter.total_cmp(&b.diameter))
+    }
+
     /// A drill within `tol` of `diameter`.
     pub fn drill_for(&self, diameter: f64, tol: f64) -> Option<&Tool> {
         self.tools
