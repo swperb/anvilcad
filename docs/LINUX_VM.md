@@ -92,6 +92,9 @@ up with a message. So parallel agents can share the NAS without pulling a VM out
 each other's builds. Only the VMs in `TEST_VMS` (default `anvilwin11 anvillinux`) are ever
 stopped; Home Assistant never is.
 
+When the VM is the always-on development server it is *pinned*: it starts with the NAS and no
+harness command shuts it down to make room. See [DEV_SERVER.md](DEV_SERVER.md).
+
 Once the RAM is upgraded:
 
 ```bash

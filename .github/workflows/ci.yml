@@ -44,7 +44,7 @@ jobs:
       # the ubuntu-latest image, so this needs no install and costs nothing.
       - name: Lint the VM harness scripts
         if: runner.os == 'Linux'
-        run: shellcheck -x -S warning scripts/vm/truenas.sh scripts/winvm/winvm scripts/linuxvm/linuxvm scripts/linuxvm/provision.sh
+        run: shellcheck -x -S warning scripts/vm/truenas.sh scripts/winvm/winvm scripts/linuxvm/linuxvm scripts/linuxvm/provision.sh scripts/linuxvm/devserver.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace

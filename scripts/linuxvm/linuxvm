@@ -198,20 +198,73 @@ cmd_status() {
   fi
 }
 
-# Runs provision.sh in the VM under nohup (so a dropped connection does not stop it) and
-# follows its log until it finishes.
-cmd_provision() {
-  scp -q "${VM_SSH_OPTS[@]}" "$HERE/provision.sh" "$VM_LOGIN@$(host):provision.sh"
-  vm "mkdir -p ~/anvil && rm -f ~/anvil/provision.status && (nohup sh -c 'bash ~/provision.sh; echo \$? > ~/anvil/provision.status' > ~/anvil/provision.log 2>&1 &)"
+# Copies a script into the VM and runs it there under nohup (so a dropped connection does not
+# stop it), following its log until it finishes: run_followed SCRIPT NAME [VAR=value...].
+run_followed() {
+  local script="$1" name="$2" envs="" a; shift 2
+  for a in "$@"; do envs+="$(printf '%q' "$a") "; done
+  scp -q "${VM_SSH_OPTS[@]}" "$script" "$VM_LOGIN@$(host):$name.sh"
+  vm "mkdir -p ~/anvil && rm -f ~/anvil/$name.status && (nohup sh -c 'env ${envs}bash ~/$name.sh; echo \$? > ~/anvil/$name.status' > ~/anvil/$name.log 2>&1 &)"
   local shown=0 n st
   while :; do
-    n="$(vm "wc -l < ~/anvil/provision.log" 2>/dev/null || echo "$shown")"
-    if [ "$n" -gt "$shown" ]; then vm "sed -n '$((shown + 1)),${n}p' ~/anvil/provision.log" 2>/dev/null || true; shown=$n; fi
-    st="$(vm "cat ~/anvil/provision.status 2>/dev/null" 2>/dev/null || true)"
+    n="$(vm "wc -l < ~/anvil/$name.log" 2>/dev/null || echo "$shown")"
+    if [ "$n" -gt "$shown" ]; then vm "sed -n '$((shown + 1)),${n}p' ~/anvil/$name.log" 2>/dev/null || true; shown=$n; fi
+    st="$(vm "cat ~/anvil/$name.status 2>/dev/null" 2>/dev/null || true)"
     [ -n "$st" ] && break
     sleep 10
   done
-  [ "$st" = 0 ] || die "provisioning failed (exit $st); see ~/anvil/provision.log in the VM"
+  [ "$st" = 0 ] || die "$name failed (exit $st); see ~/anvil/$name.log in the VM"
+}
+
+cmd_provision() { run_followed "$HERE/provision.sh" provision; }
+
+# The always-on Claude Code development server (docs/DEV_SERVER.md).
+cmd_devserver() {
+  local sub="${1:-status}"; shift || true
+  case "$sub" in
+    setup)
+      # Commits made in the VM carry the same identity as this machine's, for the DCO sign-off.
+      run_followed "$HERE/devserver.sh" devserver \
+        "DEVSERVER_GIT_NAME=$(git -C "$REPO" config user.name || true)" \
+        "DEVSERVER_GIT_EMAIL=$(git -C "$REPO" config user.email || true)"
+      vm_pin on ;;
+    login)
+      # Interactive: the Claude and GitHub sign-ins need a browser, so they are done here once,
+      # then the Remote Control terminal is shown to answer its first-run questions.
+      exec ssh "${VM_SSH_OPTS[@]/BatchMode=yes/BatchMode=no}" -t "$VM_LOGIN@$(host)" 'bash -lc '"$(printf '%q' '
+        export PATH="$HOME/.local/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$PATH"
+        unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+        if [ "$(claude auth status 2>/dev/null | jq -r .loggedIn)" != true ]; then
+          echo "== Claude: open the URL it prints (press c to copy it), sign in, paste the code back"
+          claude auth login || exit 1
+        fi
+        if ! gh auth status >/dev/null 2>&1; then
+          echo "== GitHub: sign in, so sessions can push branches and open pull requests"
+          gh auth login -h github.com -p https -w || exit 1
+        fi
+        gh auth setup-git
+        systemctl --user restart anvil-claude-rc.service
+        echo "== Remote Control: answer any questions it asks (trust the folder, enable Remote Control)."
+        echo "   Then detach with Ctrl-b d; it keeps running. Sessions show up in the Claude app."
+        sleep 3
+        exec tmux -L claude-rc attach -t rc
+      ')" ;;
+    attach) exec ssh "${VM_SSH_OPTS[@]/BatchMode=yes/BatchMode=no}" -t "$VM_LOGIN@$(host)" 'tmux -L claude-rc attach -t rc' ;;
+    status)
+      vm '
+        export PATH="$HOME/.local/bin:$HOME/.local/node/bin:$PATH"
+        echo "service: $(systemctl --user is-active anvil-claude-rc.service 2>/dev/null)"
+        echo "claude:  $(claude --version 2>/dev/null || echo not installed), signed in: $(claude auth status 2>/dev/null | jq -r .loggedIn 2>/dev/null || echo unknown)"
+        echo "github:  $(gh auth status >/dev/null 2>&1 && echo signed in || echo not signed in)"
+        echo "disk:    $(df -h --output=avail ~ | tail -1 | tr -d " ") free"
+        echo "--- Remote Control terminal (last lines)"
+        tmux -L claude-rc capture-pane -p -t rc 2>/dev/null | grep -v "^\s*$" | tail -12 || echo "(not running)"'
+      if vm_pinned "$VM_NAME"; then echo "pinned:  yes (starts with the NAS; not stopped to make room)"; else echo "pinned:  no"; fi ;;
+    pin) vm_pin on ;;
+    unpin) vm_pin off ;;
+    restart) vm 'systemctl --user restart anvil-claude-rc.service && systemctl --user is-active anvil-claude-rc.service' ;;
+    *) die "usage: $TOOL devserver setup|login|attach|status|restart|pin|unpin" ;;
+  esac
 }
 
 usage() {
@@ -258,6 +311,17 @@ Memory (the NAS runs one test VM at a time unless it has room for more)
                          (never stop the other VM; for when the NAS has the RAM) or exclusive
                          (always stop the other VM). Set it in ~/.config/anvilcad/vms.env.
 
+Always-on Claude Code development server (docs/DEV_SERVER.md)
+  devserver setup        install Claude Code and the dev tools, clone the repository, start
+                         the Remote Control service, and pin the VM on
+  devserver login        sign in to Claude and GitHub (interactive, once), then show the
+                         Remote Control terminal to answer its first-run questions
+  devserver attach       show the Remote Control terminal (detach with Ctrl-b d)
+  devserver status       service, sign-ins, disk, and the terminal's last lines
+  devserver restart      restart the Remote Control service
+  devserver pin | unpin  keep the VM on (start with the NAS, never stopped to make room for
+                         the Windows VM) or let it take turns again
+
 Shell
   ssh [command]          open a shell, or run one command
 EOF
@@ -273,11 +337,12 @@ main() {
   esac
   vm_common_command "$c" "$@" && return
   case "$c" in
-    provision|sync|cargo|check|agent|gui|ssh) ensure_up ;;
+    provision|sync|cargo|check|agent|gui|ssh|devserver) ensure_up ;;
     *) usage >&2; exit 2 ;;
   esac
   case "$c" in
     provision) cmd_provision ;;
+    devserver) cmd_devserver "$@" ;;
     sync) cmd_sync ;;
     cargo) cmd_cargo "$@" ;;
     check) cmd_check ;;
