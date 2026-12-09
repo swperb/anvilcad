@@ -20,14 +20,16 @@ Code: `crates/anvil-cam/src/post.rs` (format and generator), `verify.rs` (verifi
 
 ## The post format
 
-See the three examples in `crates/anvil-cam/posts/`: a generic Fanuc-style mill,
-LinuxCNC and GRBL 1.1. A post has these tables:
+See the four examples in `crates/anvil-cam/posts/`: a generic Fanuc-style mill,
+LinuxCNC, GRBL 1.1, and a FADAL VMC in inches with E fixture offsets. A post has these tables:
 
 - `[post]`: name, version (`1.2.3`), description, authors, and the SPDX licence of the
   definition itself.
 - `[format]`: units (`mm` or `inch`), decimal places for coordinates and feeds, block
   numbers (start and step, 0 for none), comment style (`parens`, `semicolon`, `none`),
-  longest line, `%` wrapping, two-digit codes (`G00`).
+  longest line, `%` wrapping, two-digit codes (`G00`), and how `{work_offset}` selects the
+  work offset: `work_offset_style = "g54"` (the default, `G54` to `G59` for offsets 1 to 6)
+  or `"e"` (FADAL fixture offsets, `E1` to `E48`; such a post must allow the letter `E`).
 - `[capabilities]`: arcs, helical arcs, canned drilling cycles, automatic tool changer,
   largest arc sweep per block (arcs are split above it).
 - `[machine]`: travel limits per axis in machine coordinates, maximum feed, spindle speed
@@ -72,6 +74,10 @@ Rejected outright:
   G59, G61, G64, G73, G80 to G83, G90, G91, G91.1, G94, G98, G99, and M0 to M9, M30; other
   planes, inverse-time feed, radius-format arcs and absolute arc centres are not
   followed and so not accepted);
+- the letter `E` except from a post with `work_offset_style = "e"`, where `E1` to `E48`
+  select a fixture offset (taken to be the program zero given to the verifier) and `E0`
+  cancels it; after `E0` coordinates are machine coordinates and only rapid moves are
+  accepted until an offset is selected again;
 - expressions and any character outside plain words (`[`, `]`, `=`, `<`, `>`, `*` and so on);
 - feeds, spindle speeds, tool and offset numbers out of the machine's range; any
   coordinate beyond 100 m; any point of any move (arcs sampled along their length,

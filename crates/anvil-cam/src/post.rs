@@ -37,6 +37,27 @@ pub enum Units {
     Inch,
 }
 
+/// How the control selects a work offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkOffsetStyle {
+    /// `G54` to `G59` (offsets 1 to 6).
+    #[default]
+    G54,
+    /// FADAL fixture offsets: `E1` to `E48`, and `E0` to cancel.
+    E,
+}
+
+impl WorkOffsetStyle {
+    /// The highest work offset number the style can select.
+    pub fn max_offset(self) -> u32 {
+        match self {
+            WorkOffsetStyle::G54 => 6,
+            WorkOffsetStyle::E => 48,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CommentStyle {
@@ -84,6 +105,10 @@ pub struct Format {
     /// Write `G0` as `G00` and so on.
     #[serde(default)]
     pub two_digit_codes: bool,
+    /// How `{work_offset}` selects the work offset: `g54` (`G54` to `G59`, the default)
+    /// or `e` (FADAL `E1` to `E48`).
+    #[serde(default)]
+    pub work_offset_style: WorkOffsetStyle,
 }
 
 fn default_line_len() -> usize {
@@ -405,6 +430,9 @@ impl PostDefinition {
         if !self.allow.words.chars().all(|c| c.is_ascii_uppercase()) || self.allow.words.is_empty() {
             return Err(CamError::Post("allowed words must be upper-case letters".into()));
         }
+        if f.work_offset_style == WorkOffsetStyle::E && !self.allow.words.contains('E') {
+            return Err(CamError::Post("E work offsets need `E` in the allowed words".into()));
+        }
         for d in &self.declared {
             if d.reason.trim().len() < 20 {
                 return Err(CamError::Post(format!(
@@ -447,11 +475,12 @@ impl PostDefinition {
 }
 
 /// The three example posts shipped with the crate: (file name, text).
-pub fn bundled() -> [(&'static str, &'static str); 3] {
+pub fn bundled() -> [(&'static str, &'static str); 4] {
     [
         ("fanuc-generic-mill.toml", include_str!("../posts/fanuc-generic-mill.toml")),
         ("linuxcnc-mill.toml", include_str!("../posts/linuxcnc-mill.toml")),
         ("grbl-1.1.toml", include_str!("../posts/grbl-1.1.toml")),
+        ("fadal-vmc-inch.toml", include_str!("../posts/fadal-vmc-inch.toml")),
     ]
 }
 
@@ -460,7 +489,7 @@ pub fn bundled() -> [(&'static str, &'static str); 3] {
 pub struct ProgramSettings {
     pub program_number: u32,
     pub program_name: String,
-    /// 1 = G54 ... 6 = G59.
+    /// 1 = G54 ... 6 = G59; for posts with E offsets, 1 = E1 ... 48 = E48.
     pub work_offset: u32,
     pub safe_z: f64,
 }
@@ -730,10 +759,14 @@ impl Writer<'_> {
 /// Writes `toolpath` as a program for the machine `def` describes.
 pub fn generate(def: &PostDefinition, toolpath: &Toolpath, settings: &ProgramSettings) -> Result<Program> {
     def.check()?;
-    if !(1..=6).contains(&settings.work_offset) {
+    let style = def.format.work_offset_style;
+    if !(1..=style.max_offset()).contains(&settings.work_offset) {
         return Err(CamError::InvalidParameter {
             name: "work offset",
-            reason: "must be 1 (G54) to 6 (G59)".into(),
+            reason: match style {
+                WorkOffsetStyle::G54 => "must be 1 (G54) to 6 (G59)".into(),
+                WorkOffsetStyle::E => "must be 1 (E1) to 48 (E48)".into(),
+            },
         });
     }
     crate::error::finite("safe Z", settings.safe_z)?;
@@ -760,7 +793,13 @@ pub fn generate(def: &PostDefinition, toolpath: &Toolpath, settings: &ProgramSet
     vars.insert("program_number", format!("{}", settings.program_number.min(9999)));
     vars.insert("program_name", name.to_ascii_uppercase());
     vars.insert("units_code", units_code);
-    vars.insert("work_offset", w.code('G', 53 + settings.work_offset));
+    vars.insert(
+        "work_offset",
+        match style {
+            WorkOffsetStyle::G54 => w.code('G', 53 + settings.work_offset),
+            WorkOffsetStyle::E => format!("E{}", settings.work_offset),
+        },
+    );
     vars.insert("safe_z", w.num(settings.safe_z));
     if def.format.percent {
         w.line("%")?;
