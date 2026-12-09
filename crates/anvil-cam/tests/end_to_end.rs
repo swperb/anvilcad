@@ -31,7 +31,8 @@ fn job() -> Job {
     tools.add(Tool::drill(3, 6.0)).unwrap();
     tools.add(Tool::flat_end_mill(4, 6.0, 3)).unwrap();
     let material = Material::library().into_iter().find(|m| m.name.contains("6061")).unwrap();
-    Job { tools, material, max_rpm: 12_000.0, setups: Vec::new() }
+    // The slowest spindle among the bundled posts (the FADAL, 10,000 rpm), so every post can run it.
+    Job { tools, material, max_rpm: 10_000.0, setups: Vec::new() }
 }
 
 #[test]

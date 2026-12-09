@@ -4,6 +4,10 @@
 //! against the post's declared rules:
 //!
 //! - every character, word and code is one it understands and the post allows;
+//! - work offsets: `G54` to `G59`, or for posts with FADAL fixture offsets `E1` to `E48`
+//!   and `E0` to cancel. Every selected offset is taken to be at the program zero given
+//!   in the options; after `E0` coordinates are machine coordinates, and only rapid
+//!   moves are accepted until an offset is selected again;
 //! - dangerous constructs (offset and parameter writes, coordinate shifts, macro
 //!   variables and calls, subprogram and external program calls, file output, override
 //!   locks, soft limits off, controller settings, block delete) are rejected unless the
@@ -19,7 +23,7 @@
 //! the simulator can check it for gouges and collisions. Nothing a post or an AI says
 //! can override a rejection here.
 
-use crate::post::{Construct, PostDefinition, Units};
+use crate::post::{Construct, PostDefinition, Units, WorkOffsetStyle};
 use crate::toolpath::{Item, MoveKind, SpindleDir, Toolpath, arc_points};
 use anvil_kernel::{Vec2, Vec3, v2, v3};
 use serde::{Deserialize, Serialize};
@@ -149,6 +153,8 @@ struct State {
     ended: bool,
     first_block: bool,
     assumed_start: bool,
+    /// A work offset is in effect (false after `E0`).
+    offset_active: bool,
 }
 
 #[derive(Clone)]
@@ -272,6 +278,7 @@ pub fn verify(text: &str, def: &PostDefinition, opts: &VerifyOptions) -> VerifyR
         ended: false,
         first_block: true,
         assumed_start: false,
+        offset_active: true,
     };
     ctx.rep.toolpath.start = opts.start;
     let allow_g: BTreeSet<&str> = def.allow.g.iter().map(String::as_str).collect();
@@ -423,6 +430,10 @@ pub fn verify(text: &str, def: &PostDefinition, opts: &VerifyOptions) -> VerifyR
             if !def.allow.words.contains(letter) {
                 ctx.err(format!("word `{letter}` is not allowed by this post"));
                 ok = false;
+            } else if letter == 'E' && def.format.work_offset_style != WorkOffsetStyle::E {
+                // On a FADAL E selects a fixture offset; elsewhere it may be anything.
+                ctx.err("word `E` is only accepted from posts that select work offsets with E");
+                ok = false;
             }
             words.push(Word { letter, text: num, value });
             i = k;
@@ -476,7 +487,7 @@ fn block(ctx: &mut Ctx, st: &mut State, words: &[Word], allow_g: &BTreeSet<&str>
         return;
     }
     st.first_block = false;
-    for l in "XYZIJKFSTHDRPQ".chars() {
+    for l in "XYZIJKFSTHDRPQE".chars() {
         if words.iter().filter(|w| w.letter == l).count() > 1 {
             ctx.err(format!("word `{l}` appears twice in one block"));
             return;
@@ -618,6 +629,20 @@ fn block(ctx: &mut Ctx, st: &mut State, words: &[Word], allow_g: &BTreeSet<&str>
     if has("G49") {
         st.length_offset = None;
     }
+    // FADAL fixture offset (the letter is only accepted for posts that use it).
+    if let Some(e) = get('E') {
+        if e.value < 0.0 || e.value.fract() != 0.0 || e.value > 48.0 {
+            ctx.err(format!("fixture offset E{} is not valid (E0 to E48)", e.text));
+            return;
+        }
+        st.offset_active = e.value != 0.0;
+    }
+    // With the offset cancelled, absolute coordinates are machine coordinates: shift them
+    // into the program frame the rest of the verifier works in.
+    let off = ctx.opts.work_offset;
+    let to_frame = |a: usize, v: f64| -> f64 {
+        if st.absolute && !st.offset_active { v - [off.x, off.y, off.z][a] } else { v }
+    };
     if has("G4") {
         if p_word.is_none_or(|p| p < 0.0) {
             ctx.err("dwell without a valid P");
@@ -629,7 +654,7 @@ fn block(ctx: &mut Ctx, st: &mut State, words: &[Word], allow_g: &BTreeSet<&str>
         let mut inter = current(st);
         for (a, l) in ['X', 'Y', 'Z'].iter().enumerate() {
             if let Some(w) = get(*l) {
-                let v = w.value * scale;
+                let v = to_frame(a, w.value * scale);
                 let base = inter[a].unwrap_or(0.0);
                 inter[a] = Some(if st.absolute { v } else { base + v });
             }
@@ -666,7 +691,7 @@ fn block(ctx: &mut Ctx, st: &mut State, words: &[Word], allow_g: &BTreeSet<&str>
     let axes: Vec<(usize, f64)> = ['X', 'Y', 'Z']
         .iter()
         .enumerate()
-        .filter_map(|(a, l)| get(*l).map(|w| (a, w.value * scale)))
+        .filter_map(|(a, l)| get(*l).map(|w| (a, to_frame(a, w.value * scale))))
         .collect();
     let Some(mode) = st.motion.clone() else {
         if !axes.is_empty() {
@@ -675,6 +700,10 @@ fn block(ctx: &mut Ctx, st: &mut State, words: &[Word], allow_g: &BTreeSet<&str>
         return;
     };
     if axes.is_empty() && motion_code.is_none() {
+        return;
+    }
+    if mode != "G0" && !st.offset_active {
+        ctx.err("cutting with the fixture offset cancelled (E0) is not accepted");
         return;
     }
     let mut target = current(st);
@@ -1015,6 +1044,85 @@ mod tests {
         // No end.
         let cut = base.replace("M30", "");
         assert!(verify(&cut, &def, &opts()).errors().any(|i| i.message.contains("end")));
+    }
+
+    fn fadal() -> PostDefinition {
+        let (_, text) = bundled().into_iter().find(|(n, _)| n.starts_with("fadal")).unwrap();
+        PostDefinition::from_toml(text).unwrap()
+    }
+
+    #[test]
+    fn fadal_fixture_offsets_are_followed() {
+        let def = fadal();
+        let settings = ProgramSettings { work_offset: 2, ..ProgramSettings::default() };
+        let text = generate(&def, &sample_path(), &settings).unwrap().text;
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"E2"), "{text}");
+        assert!(lines.contains(&"X0.0000 Y0.0000 E0") || lines.contains(&"X0 Y0 E0"), "{text}");
+        assert!(!text.contains("G54") && !text.contains("G55"), "{text}");
+        let rep = verify(&text, &def, &opts());
+        assert!(rep.passed(), "{text}\n{:?}", rep.issues);
+        // After E0 the last move goes to machine X0 Y0, which is program (400, 225).
+        let end = rep.toolpath.moves().last().unwrap().to;
+        assert!((end.x - 400.0).abs() < 1e-9 && (end.y - 225.0).abs() < 1e-9, "{end:?}");
+
+        // Offsets beyond E48, or not whole, are refused.
+        for bad in ["E49", "E1.5", "E-1"] {
+            let t = text.replacen("E2\n", &format!("{bad}\n"), 1);
+            assert!(!verify(&t, &def, &opts()).passed(), "accepted {bad}");
+        }
+        // Cutting with the offset cancelled is refused.
+        let t = text.replacen("E2\n", "E0\n", 1);
+        assert!(verify(&t, &def, &opts()).errors().any(|i| i.message.contains("E0")), "{t}");
+        // The generator refuses offsets the style cannot select.
+        let s49 = ProgramSettings { work_offset: 49, ..ProgramSettings::default() };
+        assert!(generate(&def, &sample_path(), &s49).is_err());
+        let s7 = ProgramSettings { work_offset: 7, ..ProgramSettings::default() };
+        assert!(generate(&fanuc(), &sample_path(), &s7).is_err());
+        assert!(generate(&def, &sample_path(), &s7).is_ok());
+    }
+
+    #[test]
+    fn e_words_need_a_post_with_e_offsets() {
+        // A G54 post that allows E still may not use it: the verifier cannot say what it does.
+        let mut def = fanuc();
+        def.allow.words.push('E');
+        let rep = verify(&program_with("E2"), &def, &opts());
+        assert!(rep.errors().any(|i| i.message.contains("word `E`")), "{:?}", rep.issues);
+        // A post with E offsets must allow the letter.
+        let mut def = fadal();
+        def.allow.words = def.allow.words.replace('E', "");
+        assert!(def.check().is_err());
+        // ...and may not also allow G54 to G59.
+        let mut def = fadal();
+        def.allow.g.push("G54".into());
+        assert!(def.check().unwrap_err().to_string().contains("G54"));
+    }
+
+    #[test]
+    fn g54_after_e0_cannot_hide_a_rapid_in_the_wrong_frame() {
+        // E0 cancels the offset; on the control G54 would bring one back, while the
+        // verifier would go on reading coordinates as machine coordinates and check this
+        // rapid 300 mm above where it really goes. A post allowing both is refused before
+        // any line is read.
+        let mut def = fadal();
+        let text =
+            generate(&def, &sample_path(), &ProgramSettings { work_offset: 2, ..ProgramSettings::default() })
+                .unwrap()
+                .text
+                .replacen("E2\n", "E2\nE0\nG54\nG0 Z-9.8425\nE2\n", 1);
+        for g54 in ["G54", "G054", "G59"] {
+            def.allow.g.retain(|g| !crate::post::g54_to_g59(g));
+            def.allow.g.push(g54.into());
+            let rep = verify(&text, &def, &opts());
+            assert!(
+                rep.errors().any(|i| i.message.contains(&format!("may not also allow `{g54}`"))),
+                "{:?}",
+                rep.issues
+            );
+        }
+        // The bundled FADAL post does not allow it, so the line itself is refused.
+        assert!(!verify(&text, &fadal(), &opts()).passed());
     }
 
     #[test]
