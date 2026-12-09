@@ -8,6 +8,11 @@
 //! diameter at the recognised depth, so the point goes deeper by its own length (an
 //! error is returned if that would break out of the part, and the simulator reports it
 //! as a gouge if the model has a flat-bottomed hole).
+//!
+//! A drill makes a hole its own size. It must be within 0.05 mm of the hole, unless the
+//! parameters allow it to be smaller by a stated amount: a shop drilling a 0.51 in hole
+//! with a 1/2 in drill, to ream or accept later, asks for that undersize on purpose. A
+//! drill larger than the hole is always refused, since it would cut into the part.
 
 use crate::error::{CamError, Result, finite, positive};
 use crate::features::HoleFeature;
@@ -15,6 +20,9 @@ use crate::tool::Tool;
 use crate::toolpath::{CycleKind, DrillCycle};
 use anvil_kernel::Vec2;
 use serde::{Deserialize, Serialize};
+
+/// How far any drill may differ from the hole it makes (mm).
+pub const DRILL_FIT: f64 = 0.05;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DrillParams {
@@ -26,16 +34,21 @@ pub struct DrillParams {
     pub safe_z: f64,
     /// Extra depth past the bottom of through holes, besides the drill point.
     pub breakthrough: f64,
+    /// How much smaller than the holes the drill may be, beyond the 0.05 mm any drill may
+    /// differ by (mm). Zero unless an undersize hole is wanted.
+    #[serde(default)]
+    pub max_undersize: f64,
 }
 
 impl DrillParams {
     pub fn new(feed: f64, safe_z: f64) -> DrillParams {
-        DrillParams { feed, r_clearance: 2.0, safe_z, breakthrough: 1.0 }
+        DrillParams { feed, r_clearance: 2.0, safe_z, breakthrough: 1.0, max_undersize: 0.0 }
     }
 }
 
-/// A drilling cycle per group of like holes. Fails if the tool is not a drill or its
-/// diameter differs from the holes' by more than 0.05 mm, or if `part_bottom` (the
+/// A drilling cycle per group of like holes. Fails if the tool is not a drill, if it is
+/// more than 0.05 mm larger than a hole or more than 0.05 mm plus `max_undersize`
+/// smaller, or if `part_bottom` (the
 /// lowest point of the part) would be broken through by a blind hole's drill point.
 pub fn drill_holes(
     holes: &[HoleFeature],
@@ -51,12 +64,28 @@ pub fn drill_holes(
     positive("retract clearance", p.r_clearance)?;
     finite("safe Z", p.safe_z)?;
     crate::error::non_negative("breakthrough", p.breakthrough)?;
+    crate::error::non_negative("largest undersize", p.max_undersize)?;
     let mut groups: Vec<(f64, f64, bool, Vec<Vec2>)> = Vec::new();
     for h in holes {
-        if (h.diameter - tool.diameter).abs() > 0.05 {
+        if tool.diameter > h.diameter + DRILL_FIT {
             return Err(CamError::InvalidParameter {
                 name: "tool",
-                reason: format!("a {:.2} mm drill cannot make a {:.2} mm hole", tool.diameter, h.diameter),
+                reason: format!(
+                    "a {:.2} mm drill is larger than the {:.2} mm hole and would cut into the part",
+                    tool.diameter, h.diameter
+                ),
+            });
+        }
+        if tool.diameter < h.diameter - DRILL_FIT - p.max_undersize {
+            return Err(CamError::InvalidParameter {
+                name: "tool",
+                reason: format!(
+                    "a {:.2} mm drill is {:.2} mm under the {:.2} mm hole; allow that undersize \
+                     to drill it anyway, or choose a drill of the hole's size",
+                    tool.diameter,
+                    h.diameter - tool.diameter,
+                    h.diameter
+                ),
             });
         }
         if h.top + p.r_clearance > p.safe_z {
@@ -178,6 +207,26 @@ mod tests {
         let deepest: Vec<f64> = ex.moves().filter(|m| m.kind == MoveKind::Entry).map(|m| m.to.z).collect();
         assert!(deepest.iter().any(|z| (*z - (12.0 - drill.point_length())).abs() < 1e-12));
         assert_eq!(ex.end().unwrap().z, 30.0);
+    }
+
+    #[test]
+    fn an_undersize_drill_needs_the_undersize_allowed() {
+        // A 0.51 in (12.954 mm) through hole and a 1/2 in (12.7 mm) drill: 0.254 under.
+        let holes = vec![hole(10.0, 10.0, 12.954, 50.8, 0.0, true)];
+        let drill = Tool::drill(3, 12.7);
+        let mut p = DrillParams::new(35.0, 60.0);
+        let err = drill_holes(&holes, &drill, &p, 0.0).unwrap_err();
+        assert!(err.to_string().contains("0.25 mm under"), "{err}");
+        p.max_undersize = 0.2; // 0.05 + 0.2 = 0.25 < 0.254: still refused
+        assert!(drill_holes(&holes, &drill, &p, 0.0).is_err());
+        p.max_undersize = 0.21;
+        let cycles = drill_holes(&holes, &drill, &p, 0.0).unwrap();
+        assert_eq!(cycles.len(), 1);
+        assert!((cycles[0].z - (-drill.point_length() - 1.0)).abs() < 1e-12);
+        // However much undersize is allowed, a drill larger than the hole is refused.
+        p.max_undersize = 10.0;
+        assert!(drill_holes(&holes, &Tool::drill(3, 13.1), &p, 0.0).is_err());
+        assert!(drill_holes(&holes, &Tool::drill(3, 12.99), &p, 0.0).is_ok());
     }
 
     #[test]

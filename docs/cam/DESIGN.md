@@ -92,7 +92,10 @@ publish, and are labelled as such; a tool maker's figures for the actual tool go
    no wider than 0.6 times the pocket's narrowest gap (estimated from the largest inscribed
    circle and the gaps between islands and the outer wall), leaving 0.2 mm on the walls,
    then a wall finishing pass with the same tool;
-4. drill each set of holes with a drill within 0.05 mm of their diameter.
+4. drill each set of holes with a drill within 0.05 mm of their diameter; when the library
+   has none, with the largest drill up to 0.3 mm under it (a 1/2 in drill for a 0.51 in
+   hole), noting that the holes are undersize; with neither, the notes say the holes are
+   left undrilled. A drill larger than a hole is never used.
 
 Open floors and pockets with drafted walls are reported but not machined yet. The plan is
 editable: it is a plain list of operations.
