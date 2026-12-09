@@ -343,6 +343,11 @@ fn nesting(loops: &[SliceLoop]) -> Vec<usize> {
 }
 
 /// Top of the walls and whether they are all vertical.
+///
+/// A facet of a cylindrical face is judged by the face's exact axis, not by its own
+/// normal: facets of a curved face are flat triangles between points on it, and where the
+/// face's edge is curved in height (a keyway's round end meeting a round bar) they lean
+/// by a degree or two although the face is exactly vertical.
 fn wall_info(body: &Solid, walls: &[FaceId]) -> (f64, bool) {
     let mut top = f64::NEG_INFINITY;
     let mut vertical = true;
@@ -350,7 +355,11 @@ fn wall_info(body: &Solid, walls: &[FaceId]) -> (f64, bool) {
         for v in &p.verts {
             top = top.max(v.z);
         }
-        if p.normal.z.abs() > 1e-6 {
+        let upright = match p.tag.surface {
+            SurfaceKind::Cylinder { axis_dir, .. } => axis_dir.normalized().z.abs() > 1.0 - 1e-9,
+            _ => p.normal.z.abs() <= 1e-6,
+        };
+        if !upright {
             vertical = false;
         }
     }
@@ -412,6 +421,73 @@ mod tests {
         assert!((pk.region.area() - (40.0 * 30.0 - 100.0)).abs() < 1e-6, "{}", pk.region.area());
         // The blind hole's flat bottom is not mistaken for a pocket.
         assert!(rec.pockets.iter().all(|p| (p.floor - 12.0).abs() > 1e-6));
+    }
+
+    /// A 50 mm bar lying along X with its top at Z0, and a closed keyway 9.5 wide, 50
+    /// long between its end centres and 7 deep, cut from the top with round ends.
+    pub(crate) fn keyed_bar() -> Solid {
+        let lay = anvil_kernel::Frame {
+            origin: v3(0.0, 0.0, -25.0),
+            x: v3(0.0, 1.0, 0.0),
+            y: v3(0.0, 0.0, 1.0),
+            z: v3(1.0, 0.0, 0.0),
+        };
+        let bar = cylinder(v3(0.0, 0.0, 0.0), 25.0, 200.0, 1).unwrap().transformed(&lay);
+        let mid = block(v3(75.0, -4.75, -7.0), v3(125.0, 4.75, 5.0), 2).unwrap();
+        let a = cylinder(v3(75.0, 0.0, -7.0), 4.75, 12.0, 3).unwrap();
+        let b = cylinder(v3(125.0, 0.0, -7.0), 4.75, 12.0, 4).unwrap();
+        bar.subtract(&mid.union(&a).union(&b))
+    }
+
+    #[test]
+    fn keyway_in_a_round_bar_has_vertical_walls() {
+        let rec = recognize(&keyed_bar(), 0.0).unwrap();
+        let closed: Vec<_> = rec.pockets.iter().filter(|p| !p.open).collect();
+        assert_eq!(closed.len(), 1, "{:?}", rec.pockets);
+        let pk = closed[0];
+        assert!((pk.floor + 7.0).abs() < 1e-9, "{}", pk.floor);
+        assert!(pk.vertical_walls, "{:?}", rec.notes);
+        let (lo, hi) = pk.region.bounds();
+        // The round ends are faceted, so the outline is within 0.05 mm of the true one.
+        assert!((lo.x - 70.25).abs() < 0.05 && (hi.x - 129.75).abs() < 0.05, "{lo:?} {hi:?}");
+        assert!((hi.y - lo.y - 9.5).abs() < 1e-6);
+    }
+
+    /// One triangle, tagged as `surface`, with corners at the given angles (degrees) and
+    /// heights on a vertical circle of radius 5 round the origin.
+    fn wall_facet(surface: SurfaceKind, corners: [(f64, f64); 3]) -> Solid {
+        let verts = corners
+            .iter()
+            .map(|&(a, z)| v3(5.0 * a.to_radians().cos(), 5.0 * a.to_radians().sin(), z))
+            .collect();
+        let id = FaceId { feature: 1, index: 0 };
+        Solid::new(
+            anvil_kernel::Polygon::new(verts, anvil_kernel::FaceTag { id, surface }).into_iter().collect(),
+        )
+    }
+
+    #[test]
+    fn leaning_facets_of_a_vertical_cylinder_are_vertical_walls() {
+        // Three points on a vertical cylinder at different heights: the facet leans, as
+        // facets do where a keyway's round end meets the curved top of a bar.
+        let corners = [(0.0, 0.0), (10.0, -0.5), (20.0, 0.0)];
+        let id = FaceId { feature: 1, index: 0 };
+        let upright = SurfaceKind::Cylinder {
+            axis_origin: v3(0.0, 0.0, -10.0),
+            axis_dir: v3(0.0, 0.0, 1.0),
+            radius: 5.0,
+        };
+        let body = wall_facet(upright, corners);
+        assert!(body.polygons[0].normal.z.abs() > 1e-3, "{:?}", body.polygons[0].normal);
+        assert_eq!(wall_info(&body, &[id]), (0.0, true));
+        // The same facet on a tilted cylinder, or on a plane, is not a vertical wall.
+        let tilted = SurfaceKind::Cylinder {
+            axis_origin: v3(0.0, 0.0, -10.0),
+            axis_dir: v3(0.0, 0.1, 1.0),
+            radius: 5.0,
+        };
+        assert!(!wall_info(&wall_facet(tilted, corners), &[id]).1);
+        assert!(!wall_info(&wall_facet(SurfaceKind::Plane, corners), &[id]).1);
     }
 
     #[test]
