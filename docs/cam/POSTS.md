@@ -29,7 +29,8 @@ LinuxCNC, GRBL 1.1, and a FADAL VMC in inches with E fixture offsets. A post has
   numbers (start and step, 0 for none), comment style (`parens`, `semicolon`, `none`),
   longest line, `%` wrapping, two-digit codes (`G00`), and how `{work_offset}` selects the
   work offset: `work_offset_style = "g54"` (the default, `G54` to `G59` for offsets 1 to 6)
-  or `"e"` (FADAL fixture offsets, `E1` to `E48`; such a post must allow the letter `E`).
+  or `"e"` (FADAL fixture offsets, `E1` to `E48`; such a post must allow the letter `E` and may not
+  allow `G54` to `G59`, so the offset has one way to be selected and the verifier can follow it).
 - `[capabilities]`: arcs, helical arcs, canned drilling cycles, automatic tool changer,
   largest arc sweep per block (arcs are split above it).
 - `[machine]`: travel limits per axis in machine coordinates, maximum feed, spindle speed

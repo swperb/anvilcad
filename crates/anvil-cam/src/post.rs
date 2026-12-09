@@ -37,6 +37,13 @@ pub enum Units {
     Inch,
 }
 
+/// `G54` to `G59`, however written (`G054`).
+pub(crate) fn g54_to_g59(code: &str) -> bool {
+    code.strip_prefix('G')
+        .and_then(|n| n.parse::<f64>().ok())
+        .is_some_and(|n| (54.0..=59.0).contains(&n) && n.fract() == 0.0)
+}
+
 /// How the control selects a work offset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -430,8 +437,17 @@ impl PostDefinition {
         if !self.allow.words.chars().all(|c| c.is_ascii_uppercase()) || self.allow.words.is_empty() {
             return Err(CamError::Post("allowed words must be upper-case letters".into()));
         }
-        if f.work_offset_style == WorkOffsetStyle::E && !self.allow.words.contains('E') {
-            return Err(CamError::Post("E work offsets need `E` in the allowed words".into()));
+        if f.work_offset_style == WorkOffsetStyle::E {
+            if !self.allow.words.contains('E') {
+                return Err(CamError::Post("E work offsets need `E` in the allowed words".into()));
+            }
+            // One way to select the offset: with both, E0 then G54 would leave an offset in
+            // effect that the verifier takes as cancelled.
+            if let Some(g) = self.allow.g.iter().find(|g| g54_to_g59(g)) {
+                return Err(CamError::Post(format!(
+                    "a post with E work offsets may not also allow `{g}`; select offsets with E only"
+                )));
+            }
         }
         for d in &self.declared {
             if d.reason.trim().len() < 20 {

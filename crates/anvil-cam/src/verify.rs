@@ -1093,6 +1093,36 @@ mod tests {
         let mut def = fadal();
         def.allow.words = def.allow.words.replace('E', "");
         assert!(def.check().is_err());
+        // ...and may not also allow G54 to G59.
+        let mut def = fadal();
+        def.allow.g.push("G54".into());
+        assert!(def.check().unwrap_err().to_string().contains("G54"));
+    }
+
+    #[test]
+    fn g54_after_e0_cannot_hide_a_rapid_in_the_wrong_frame() {
+        // E0 cancels the offset; on the control G54 would bring one back, while the
+        // verifier would go on reading coordinates as machine coordinates and check this
+        // rapid 300 mm above where it really goes. A post allowing both is refused before
+        // any line is read.
+        let mut def = fadal();
+        let text =
+            generate(&def, &sample_path(), &ProgramSettings { work_offset: 2, ..ProgramSettings::default() })
+                .unwrap()
+                .text
+                .replacen("E2\n", "E2\nE0\nG54\nG0 Z-9.8425\nE2\n", 1);
+        for g54 in ["G54", "G054", "G59"] {
+            def.allow.g.retain(|g| !crate::post::g54_to_g59(g));
+            def.allow.g.push(g54.into());
+            let rep = verify(&text, &def, &opts());
+            assert!(
+                rep.errors().any(|i| i.message.contains(&format!("may not also allow `{g54}`"))),
+                "{:?}",
+                rep.issues
+            );
+        }
+        // The bundled FADAL post does not allow it, so the line itself is refused.
+        assert!(!verify(&text, &fadal(), &opts()).passed());
     }
 
     #[test]
