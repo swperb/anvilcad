@@ -462,7 +462,9 @@ fn estimate(
         let minutes = s.feed_minutes + s.rapid_length / RAPID_MM_PER_MIN;
         let kind = match op.operation {
             Operation::Facing(_) => OperationType::Facing,
-            Operation::Adaptive { .. } => OperationType::PocketClearing,
+            // A slot as wide as the cutter (a keyway) is a closed pocket cleared in one
+            // width; counting it here keeps the v1 schema unchanged.
+            Operation::Adaptive { .. } | Operation::Slot { .. } => OperationType::PocketClearing,
             Operation::Profile { .. } => OperationType::WallFinishing,
             Operation::Drill { .. } => OperationType::Drilling,
         };
