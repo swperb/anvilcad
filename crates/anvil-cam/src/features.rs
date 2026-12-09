@@ -4,7 +4,9 @@
 //! their face and its exact surface:
 //!
 //! - Holes: concave cylindrical faces whose axis is parallel to Z and which go all the
-//!   way round. A hole is through when a ray down its axis from below the face leaves the
+//!   way round. Faces on the same axis with the same radius whose heights overlap are
+//!   one hole: CAD systems often write a hole's wall as two half-cylinder faces (STEP
+//!   files from SOLIDWORKS do). A hole is through when a ray down its axis from below the face leaves the
 //!   part; otherwise it is blind and its depth is the bottom of the cylinder. Coaxial
 //!   holes of different sizes are reported separately (the larger ones are counterbores).
 //! - Pockets: upward-facing planar faces below the top of the part are floors. The part is
@@ -35,6 +37,7 @@ pub struct HoleFeature {
     /// Bottom of the cylindrical wall.
     pub bottom: f64,
     pub through: bool,
+    /// The wall's face; the first of them when the wall is split into several faces.
     pub face: FaceId,
 }
 
@@ -181,11 +184,22 @@ pub fn recognize(body: &Solid, stock_margin: f64) -> Result<Recognized> {
     let mut rec = Recognized { top: bounds.max.z, min: bounds.min, max: bounds.max, ..Recognized::default() };
     let top = bounds.max.z;
 
-    // Holes.
+    // Holes. Each vertical cylindrical face first, then faces that are parts of one
+    // wall (same axis, same radius, overlapping heights) are joined before the checks.
+    struct Part {
+        id: FaceId,
+        center: Vec2,
+        radius: f64,
+        lo: f64,
+        hi: f64,
+        angles: Vec<f64>,
+        votes: f64,
+    }
     let mut by_face: BTreeMap<FaceId, Vec<usize>> = BTreeMap::new();
     for (i, p) in body.polygons.iter().enumerate() {
         by_face.entry(p.tag.id).or_default().push(i);
     }
+    let mut parts: Vec<Part> = Vec::new();
     for (&id, polys) in &by_face {
         let SurfaceKind::Cylinder { axis_origin, axis_dir, radius } = body.polygons[polys[0]].tag.surface
         else {
@@ -195,39 +209,54 @@ pub fn recognize(body: &Solid, stock_margin: f64) -> Result<Recognized> {
         if axis.z.abs() < 1.0 - 1e-9 || radius <= 0.0 {
             continue;
         }
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        let mut angles = Vec::new();
-        let mut votes = 0.0;
+        let mut part = Part {
+            id,
+            center: v2(axis_origin.x, axis_origin.y),
+            radius,
+            lo: f64::INFINITY,
+            hi: f64::NEG_INFINITY,
+            angles: Vec::new(),
+            votes: 0.0,
+        };
         for &pi in polys {
             let p = &body.polygons[pi];
             for v in &p.verts {
-                lo = lo.min(v.z);
-                hi = hi.max(v.z);
-                angles.push((v.y - axis_origin.y).atan2(v.x - axis_origin.x).rem_euclid(TAU));
+                part.lo = part.lo.min(v.z);
+                part.hi = part.hi.max(v.z);
+                part.angles.push((v.y - axis_origin.y).atan2(v.x - axis_origin.x).rem_euclid(TAU));
             }
             let c = p.verts.iter().fold(Vec3::ZERO, |a, b| a + *b) / p.verts.len().max(1) as f64;
             let radial = v3(c.x - axis_origin.x, c.y - axis_origin.y, 0.0).normalized();
-            votes += p.normal.dot(radial) * p.area();
+            part.votes += p.normal.dot(radial) * p.area();
         }
+        parts.push(part);
+    }
+    for group in wall_groups(&parts, |p| (p.center, p.radius, p.lo, p.hi)) {
+        let first = &parts[group[0]];
+        let (lo, hi) = group.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &k| {
+            (lo.min(parts[k].lo), hi.max(parts[k].hi))
+        });
+        let votes: f64 = group.iter().map(|&k| parts[k].votes).sum();
+        let mut angles: Vec<f64> = group.iter().flat_map(|&k| parts[k].angles.iter().copied()).collect();
         angles.sort_by(f64::total_cmp);
         let n = angles.len();
         let gap = (0..n)
             .map(|i| if i + 1 < n { angles[i + 1] - angles[i] } else { angles[0] + TAU - angles[i] })
             .fold(0.0, f64::max);
         // Material outside the cylinder (normals point at the axis) and all the way round.
-        if votes >= 0.0 || TAU - gap < TAU - 0.2 {
+        if n == 0 || votes >= 0.0 || TAU - gap < TAU - 0.2 {
             continue;
         }
-        let center = v2(axis_origin.x, axis_origin.y);
+        let center = first.center;
         let below = v3(center.x, center.y, lo - 1e-4);
         let through = body.raycast(below, v3(0.0, 0.0, -1.0)).is_none();
         rec.holes.push(HoleFeature {
             center,
-            diameter: 2.0 * radius,
+            diameter: 2.0 * first.radius,
             top: hi,
             bottom: lo,
             through,
-            face: id,
+            face: first.id,
         });
     }
 
@@ -332,6 +361,44 @@ pub fn recognize(body: &Solid, stock_margin: f64) -> Result<Recognized> {
     Ok(rec)
 }
 
+/// Groups of cylinder faces that are parts of one wall: on the same axis (centre within
+/// 1 nm), with the same radius (within 1 nm) and with heights that overlap or touch,
+/// joined transitively. `key` gives a face's centre, radius and height range. Groups are
+/// in the order of their first face.
+fn wall_groups<T>(faces: &[T], key: impl Fn(&T) -> (Vec2, f64, f64, f64)) -> Vec<Vec<usize>> {
+    const TOL: f64 = 1e-6;
+    let n = faces.len();
+    let mut owner: Vec<usize> = (0..n).collect();
+    fn root(owner: &mut [usize], mut i: usize) -> usize {
+        while owner[i] != i {
+            owner[i] = owner[owner[i]];
+            i = owner[i];
+        }
+        i
+    }
+    for a in 0..n {
+        let (ca, ra, la, ha) = key(&faces[a]);
+        for (b, fb) in faces.iter().enumerate().skip(a + 1) {
+            let (cb, rb, lb, hb) = key(fb);
+            if ca.distance(cb) < TOL && (ra - rb).abs() < TOL && la <= hb + TOL && lb <= ha + TOL {
+                let (x, y) = (root(&mut owner, a), root(&mut owner, b));
+                owner[x.max(y)] = x.min(y);
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut index: HashMap<usize, usize> = HashMap::new();
+    for i in 0..n {
+        let r = root(&mut owner, i);
+        let g = *index.entry(r).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+    }
+    groups
+}
+
 /// Nesting depth of each loop (0 = not inside any other).
 fn nesting(loops: &[SliceLoop]) -> Vec<usize> {
     (0..loops.len())
@@ -421,6 +488,62 @@ mod tests {
         assert!((pk.region.area() - (40.0 * 30.0 - 100.0)).abs() < 1e-6, "{}", pk.region.area());
         // The blind hole's flat bottom is not mistaken for a pocket.
         assert!(rec.pockets.iter().all(|p| (p.floor - 12.0).abs() > 1e-6));
+    }
+
+    /// The sample part with the through hole's wall split into two half-cylinder faces,
+    /// the way STEP files from SOLIDWORKS write a hole.
+    fn split_hole_part() -> Solid {
+        let mut part = sample_part();
+        let mut split = 0;
+        for p in &mut part.polygons {
+            if let SurfaceKind::Cylinder { radius, .. } = p.tag.surface
+                && (radius - 3.0).abs() < 1e-9
+            {
+                let c = p.verts.iter().fold(Vec3::ZERO, |a, b| a + *b) / p.verts.len() as f64;
+                if c.y > 10.0 {
+                    p.tag.id = FaceId { feature: 99, index: 1 };
+                    split += 1;
+                }
+            }
+        }
+        assert!(split > 0);
+        part
+    }
+
+    #[test]
+    fn a_hole_split_into_two_faces_is_one_hole() {
+        let rec = recognize(&split_hole_part(), 5.0).unwrap();
+        assert_eq!(rec.holes.len(), 2, "{:?}", rec.holes);
+        let through = rec.holes.iter().find(|h| h.through).unwrap();
+        assert!((through.diameter - 6.0).abs() < 1e-9);
+        assert!(through.center.distance(v2(10.0, 10.0)) < 1e-9);
+        assert!((through.top - 20.0).abs() < 1e-9 && through.bottom.abs() < 1e-9);
+        // Its outline is still left to drilling, not taken for a pocket.
+        assert_eq!(rec.pockets.iter().filter(|p| !p.open).count(), 1, "{:?}", rec.pockets);
+    }
+
+    #[test]
+    fn half_a_cylinder_is_not_a_hole() {
+        // A 6 mm cylinder centred on the block's edge leaves a half-round notch.
+        let base = block(v3(0.0, 0.0, 0.0), v3(40.0, 40.0, 20.0), 1).unwrap();
+        let notch = cylinder(v3(20.0, 0.0, -5.0), 3.0, 30.0, 2).unwrap();
+        let rec = recognize(&base.subtract(&notch), 0.0).unwrap();
+        assert!(rec.holes.is_empty(), "{:?}", rec.holes);
+    }
+
+    #[test]
+    fn wall_groups_join_coaxial_overlapping_faces_only() {
+        let c = v2(1.0, 2.0);
+        let faces = [
+            (c, 3.0, 0.0, 10.0),
+            (c, 3.0, 10.0, 20.0),           // touches the first: same wall
+            (c, 3.0, 30.0, 40.0),           // same axis and radius, a gap below: separate
+            (v2(1.0, 2.1), 3.0, 0.0, 10.0), // another axis
+            (c, 4.0, 0.0, 10.0),            // another radius (a counterbore)
+            (c, 3.0, 5.0, 8.0),             // inside the first's range
+        ];
+        let groups = wall_groups(&faces, |f| *f);
+        assert_eq!(groups, vec![vec![0, 1, 5], vec![2], vec![3], vec![4]]);
     }
 
     /// A 50 mm bar lying along X with its top at Z0, and a closed keyway 9.5 wide, 50

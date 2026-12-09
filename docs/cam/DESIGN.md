@@ -49,7 +49,9 @@ carry their face's name and exact surface. The rules are few, so they can be che
   (its facets face the axis) and which goes all the way round. It is through when a ray
   down the axis from just below the face leaves the part, and blind otherwise, with the
   depth to the bottom of the cylinder. Coaxial cylinders of different sizes are separate
-  holes (the larger are counterbores).
+  holes (the larger are counterbores). Faces on the same axis with the same radius whose
+  heights overlap are one wall, checked together: CAD systems often write a hole as two
+  half-cylinder faces, and STEP files from SOLIDWORKS do.
 - **Pockets**: every upward-facing planar face below the top of the part is a floor. The
   part is sliced 0.1 micrometres above each floor height (slices are chained exactly, with
   each edge crossing computed the same way from both sides, and fall back to the nearest end within a nanometre
