@@ -1,8 +1,8 @@
 //! AnvilCAD CAM: 2.5D milling from features to checked G-code.
 //!
 //! - [`features`] recognises holes and pockets on a part body; [`job`] turns them into
-//!   an operation list (facing, [`adaptive`] clearing, [`profile`] finishing, [`drill`]
-//!   cycles) with tools and cutting data from [`tool`], and builds a setup into one
+//!   an operation list (facing, [`adaptive`] clearing, [`profile`] finishing, [`slot`]
+//!   ramps for keyways, [`drill`] cycles) with tools and cutting data from [`tool`], and builds a setup into one
 //!   machine-independent [`toolpath`].
 //! - [`post`] writes it for a machine from a declarative post definition; [`verify`]
 //!   checks the program text against the post's rules; [`sim`] simulates it on the
@@ -27,6 +27,7 @@ pub mod raster;
 pub mod registry;
 pub mod safety;
 pub mod sim;
+pub mod slot;
 pub mod tool;
 pub mod toolpath;
 pub mod verify;

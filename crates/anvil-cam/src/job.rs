@@ -9,7 +9,8 @@
 //! [`plan_operations`] proposes an operation list from the part itself, the way
 //! feature-based CAM systems do: face the stock if it is taller than the part, clear each
 //! recognised pocket adaptively with the largest end mill that fits and finish its walls,
-//! and drill each hole with a matching drill. The rules are deliberately few and are
+//! cut a pocket that is a slot as wide as a flat end mill in the library (a keyway) by
+//! ramping that end mill along it, and drill each hole with a matching drill. The rules are deliberately few and are
 //! listed in `docs/cam/DESIGN.md`.
 
 use crate::adaptive::{AdaptiveParams, AdaptiveReport, adaptive_clear};
@@ -19,6 +20,7 @@ use crate::facing::{FacingParams, facing};
 use crate::features::{HoleFeature, Recognized, recognize};
 use crate::geom::Region;
 use crate::profile::{ProfileParams, Side, profile};
+use crate::slot::{SlotParams, slot, slot_axis};
 use crate::tool::{ToolLibrary, cutting_data};
 use crate::toolpath::{Coolant, Item, SpindleDir, Toolpath};
 use anvil_kernel::{Solid, Vec2, Vec3, v2, v3};
@@ -28,10 +30,30 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Facing(FacingParams),
-    Adaptive { region: Region, stock: Option<Vec<Region>>, params: AdaptiveParams },
-    Profile { region: Region, params: ProfileParams },
-    Drill { holes: Vec<HoleFeature>, params: DrillParams },
+    Adaptive {
+        region: Region,
+        stock: Option<Vec<Region>>,
+        params: AdaptiveParams,
+    },
+    Profile {
+        region: Region,
+        params: ProfileParams,
+    },
+    Drill {
+        holes: Vec<HoleFeature>,
+        params: DrillParams,
+    },
+    /// A slot as wide as the tool, from end centre `a` to end centre `b`.
+    Slot {
+        a: Vec2,
+        b: Vec2,
+        params: SlotParams,
+    },
 }
+
+/// How close a flat end mill's diameter must be to a slot's width for the plan to cut the
+/// slot with it in one width (mm).
+pub const SLOT_FIT: f64 = 0.01;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OperationEntry {
@@ -146,6 +168,14 @@ pub fn build_setup(job: &Job, setup: &Setup) -> Result<SetupOutput> {
                 q.tool_diameter = tool.diameter;
                 profile(&region, &q)?
             }
+            Operation::Slot { a, b, params } => {
+                let mut q = params.clone();
+                q.top = z(params.top);
+                q.bottom = z(params.bottom);
+                q.safe_z = setup.safe_z;
+                q.tool_diameter = tool.diameter;
+                slot(*a - d, *b - d, &q)?
+            }
             Operation::Drill { holes, params } => {
                 let holes: Vec<HoleFeature> = holes
                     .iter()
@@ -187,12 +217,26 @@ pub fn plan_operations(
     let cut = |t: u32| -> Result<crate::tool::CuttingData> {
         cutting_data(job.tools.get(t)?, &job.material, job.max_rpm)
     };
-    // The end mill for clearing: the largest that leaves room in every pocket.
+    // Closed pockets that are slots as wide as a flat end mill in the library: those are
+    // ramped along with that end mill, not cleared.
+    let slots: Vec<Option<(Vec2, Vec2, u32)>> = rec
+        .pockets
+        .iter()
+        .map(|p| {
+            if p.open || !p.vertical_walls {
+                return None;
+            }
+            let (a, b, w) = slot_axis(&p.region, SLOT_FIT)?;
+            job.tools.flat_end_mill_for(w, SLOT_FIT).map(|t| (a, b, t.number))
+        })
+        .collect();
+    // The end mill for clearing: the largest that leaves room in every other pocket.
     let narrowest = rec
         .pockets
         .iter()
-        .filter(|p| !p.open)
-        .map(|p| narrowest_gap(&p.region))
+        .zip(&slots)
+        .filter(|(p, s)| !p.open && s.is_none())
+        .map(|(p, _)| narrowest_gap(&p.region))
         .fold(f64::INFINITY, f64::min);
     let mill =
         job.tools.largest_end_mill(if narrowest.is_finite() { 0.6 * narrowest } else { f64::INFINITY });
@@ -221,6 +265,21 @@ pub fn plan_operations(
     }
     for (k, pk) in rec.pockets.iter().enumerate() {
         if pk.open || !pk.vertical_walls {
+            continue;
+        }
+        if let Some((a, b, n)) = slots[k] {
+            let t = job.tools.get(n)?;
+            let c = cut(n)?;
+            let mut s = SlotParams::new(t.diameter, pk.top, pk.floor, c.feed);
+            s.plunge_feed = c.plunge_feed;
+            s.safe_z = safe_z;
+            ops.push(OperationEntry {
+                name: format!("slot {}", k + 1),
+                tool: n,
+                rpm: c.rpm,
+                coolant: Coolant::Flood,
+                operation: Operation::Slot { a, b, params: s },
+            });
             continue;
         }
         let Some(t) = mill else {

@@ -155,3 +155,78 @@ fn flat_bottomed_blind_hole_is_reported_as_a_gouge() {
     assert!(!cert.safe);
     assert!(cert.reasons.iter().any(|r| r.contains("gouge")), "{:?}", cert.reasons);
 }
+
+/// 80 x 40 x 20 block with a closed keyway cut from the top: 9.5 wide, round ends 50
+/// apart along X at Y20, 7 deep.
+fn keyway_part() -> Solid {
+    let base = block(v3(0.0, 0.0, 0.0), v3(80.0, 40.0, 20.0), 1).unwrap();
+    let mid = block(v3(15.0, 15.25, 13.0), v3(65.0, 24.75, 25.0), 2).unwrap();
+    let a = cylinder(v3(15.0, 20.0, 13.0), 4.75, 12.0, 3).unwrap();
+    let b = cylinder(v3(65.0, 20.0, 13.0), 4.75, 12.0, 4).unwrap();
+    base.subtract(&mid.union(&a).union(&b))
+}
+
+#[test]
+fn a_keyway_as_wide_as_an_end_mill_is_ramped_along_with_it() {
+    use anvil_cam::job::Operation;
+    use anvil_cam::sim::{SimFindingKind, simulate};
+    let part = keyway_part();
+    let mut tools = ToolLibrary::default();
+    tools.add(Tool::flat_end_mill(1, 16.0, 3)).unwrap();
+    tools.add(Tool::flat_end_mill(2, 9.5, 3)).unwrap();
+    let material = Material::library().into_iter().find(|m| m.name.contains("304")).unwrap();
+    let job = Job { tools, material, max_rpm: 10_000.0, setups: Vec::new() };
+    let stock = Stock { min: v3(0.0, 0.0, 0.0), max: v3(80.0, 40.0, 20.0) };
+    let (ops, rec) = plan_operations(&job, &part, &stock, 30.0).unwrap();
+    let names: Vec<&str> = ops.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["slot 1"], "{rec:?}");
+    assert_eq!(ops[0].tool, 2);
+    let Operation::Slot { a, b, params } = &ops[0].operation else { panic!("{:?}", ops[0]) };
+    let ends = [(a.x, a.y), (b.x, b.y)];
+    for want in [(15.0, 20.0), (65.0, 20.0)] {
+        assert!(ends.iter().any(|e| (e.0 - want.0).abs() < 1e-6 && (e.1 - want.1).abs() < 1e-6), "{ends:?}");
+    }
+    assert!((params.top - 20.0).abs() < 1e-9 && (params.bottom - 13.0).abs() < 1e-9);
+
+    // Cut it: the whole keyway comes down to its floor, nothing else is touched.
+    let setup = Setup {
+        name: "top".into(),
+        work_offset: 1,
+        origin: v3(0.0, 0.0, 0.0),
+        stock,
+        safe_z: 30.0,
+        operations: ops,
+    };
+    let out = build_setup(&job, &setup).unwrap();
+    let mut stock_f = HeightField::block(v2(0.0, 0.0), v2(80.0, 40.0), 20.0, 0.25, 5.0).unwrap();
+    // The finished part from the exact outline (the solid's round ends are faceted).
+    let mut part_f = stock_f.clone();
+    let mut slot_cells = 0usize;
+    for j in 0..part_f.ny {
+        for i in 0..part_f.nx {
+            let c = part_f.center(i, j);
+            let t = c.x.clamp(15.0, 65.0);
+            if (c - v2(t, 20.0)).length() <= 4.75 {
+                part_f.z[j * part_f.nx + i] = 13.0;
+                slot_cells += 1;
+            }
+        }
+    }
+    let rep = simulate(&out.toolpath, job.tools.get(2).unwrap(), &mut stock_f, Some(&part_f), 0.02).unwrap();
+    assert_eq!(rep.count(SimFindingKind::Gouge), 0, "{:?}", rep.findings);
+    assert!(rep.is_clean(), "{:?}", rep.findings);
+    // The simulator places the tool every half cell, so a cell at the very side of the
+    // slot can be reached only on a ramp leg, a few hundredths above the floor.
+    assert!(rep.max_stock_left < 0.05, "{}", rep.max_stock_left);
+    let expected = slot_cells as f64 * 0.25 * 0.25 * 7.0;
+    assert!((rep.removed_volume - expected).abs() < 0.001 * expected, "{} {}", rep.removed_volume, expected);
+
+    // Without an end mill of the keyway's width it is cleared like any pocket.
+    let mut tools = ToolLibrary::default();
+    tools.add(Tool::flat_end_mill(1, 16.0, 3)).unwrap();
+    tools.add(Tool::flat_end_mill(4, 4.0, 3)).unwrap();
+    let job = Job { tools, ..job };
+    let (ops, _) = plan_operations(&job, &part, &stock, 30.0).unwrap();
+    let names: Vec<&str> = ops.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["pocket 1 clearing", "pocket 1 walls"]);
+}
