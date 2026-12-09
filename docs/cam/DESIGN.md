@@ -23,6 +23,7 @@ registry, and [ROADMAP.md](ROADMAP.md) for what comes next.
 | `adaptive` | Engagement-limited clearing and the independent engagement verifier. |
 | `facing` | Parallel passes across the stock top, entering from outside the stock, zig-zag or one way, in step-downs. |
 | `profile` | Contour finishing with cutter radius compensation done in CAM (the program holds tool-centre coordinates and needs no G41/G42), arcs kept exact, tangent lead-in and lead-out arcs placed only where they clear the walls, several radial passes and step-downs, climb milling. |
+| `slot` | Slots as wide as the cutter (keyways): recognising a slot outline and ramping along it in a zig-zag, then one level pass on the floor. |
 | `drill` | Drilling cycles from holes: drill, chip-break and full-retract peck by depth, through holes past the bottom by the drill point plus 1 mm, holes grouped and ordered nearest-first. |
 | `features` | Hole and pocket recognition from the part body. |
 | `tool` | Tools (flat, ball, bull nose, drill, spot drill), holders, tool library, cutting data by material group, chip-thinning factor. |
@@ -81,11 +82,17 @@ publish, and are labelled as such; a tool maker's figures for the actual tool go
 
 1. face the stock down to the top of the part if the stock is taller, with the largest end
    mill;
-2. for each closed pocket with vertical walls: adaptive clearing with the largest end mill
+2. for each closed pocket with vertical walls that is a slot with round ends (a keyway)
+   whose width is within 0.01 mm of a flat end mill in the library: ramp that end mill
+   along the slot between the centres of its round ends, a zig-zag no deeper than a tenth
+   of the diameter per leg and no steeper than 3 degrees, then one level pass on the
+   floor. There is no room beside the tool for clearing or a wall pass, and the slot's
+   width is the cutter's own, as keyseats are usually cut;
+3. for each other closed pocket with vertical walls: adaptive clearing with the largest end mill
    no wider than 0.6 times the pocket's narrowest gap (estimated from the largest inscribed
    circle and the gaps between islands and the outer wall), leaving 0.2 mm on the walls,
    then a wall finishing pass with the same tool;
-3. drill each set of holes with a drill within 0.05 mm of their diameter.
+4. drill each set of holes with a drill within 0.05 mm of their diameter.
 
 Open floors and pockets with drafted walls are reported but not machined yet. The plan is
 editable: it is a plain list of operations.

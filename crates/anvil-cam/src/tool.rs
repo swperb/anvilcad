@@ -381,6 +381,15 @@ impl ToolLibrary {
             .max_by(|a, b| a.diameter.total_cmp(&b.diameter))
     }
 
+    /// A flat end mill within `tol` of `diameter`, the closest if several: the cutter for
+    /// a slot as wide as itself.
+    pub fn flat_end_mill_for(&self, diameter: f64, tol: f64) -> Option<&Tool> {
+        self.tools
+            .iter()
+            .filter(|t| t.shape == ToolShape::Flat && (t.diameter - diameter).abs() <= tol)
+            .min_by(|a, b| (a.diameter - diameter).abs().total_cmp(&(b.diameter - diameter).abs()))
+    }
+
     /// A drill within `tol` of `diameter`.
     pub fn drill_for(&self, diameter: f64, tol: f64) -> Option<&Tool> {
         self.tools
