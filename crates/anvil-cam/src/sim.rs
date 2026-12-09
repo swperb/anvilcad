@@ -6,7 +6,10 @@
 //! of at most half a cell, lowering the stock under its cutting envelope. At every step
 //! it checks:
 //!
-//! - gouge: the cutting envelope below the finished part's surface;
+//! - gouge: the cutting envelope inside the finished part, by more than the tolerance
+//!   both below the tool and beside it. A tool the same width as a slot touches its
+//!   walls; part material less than the tolerance inside the side of the tool (the
+//!   faceting of a curved wall, say) is that contact, not a gouge;
 //! - rapid in material: a rapid move whose tool would touch stock;
 //! - link in material: a link feed that cuts (links are planned through cleared space);
 //! - shank in material: stock above the flutes, within the shank;
@@ -225,7 +228,8 @@ pub const MAX_FINDINGS: usize = 1000;
 
 /// Runs `toolpath` (expanded) with `tool` through `stock`, which is cut as it goes.
 /// `part`, if given, is the finished part's top surface for gouge and holder checks.
-/// Depths less than `tol` are ignored.
+/// Depths less than `tol` are ignored, and for gouges so is part material less than `tol`
+/// inside the side of the tool.
 pub fn simulate(
     toolpath: &Toolpath,
     tool: &Tool,
@@ -290,7 +294,10 @@ pub fn simulate(
                         let idx = j * stock.nx + i;
                         if let Some(p) = part {
                             let pz = p.z[idx];
-                            if pz > bottom + tol {
+                            // Gouging also from `tol` further out: material within `tol`
+                            // of the tool's side is contact with a wall, not a gouge.
+                            let deep = |h: f64| pz > tip.z + h + tol;
+                            if deep(h) && tool.profile_height(d + tol).is_some_and(deep) {
                                 record(&mut rep, SimFindingKind::Gouge, tip, seg.item, pz - bottom);
                             }
                         }
@@ -434,6 +441,62 @@ mod tests {
         let g = rep.findings.iter().find(|f| f.kind == SimFindingKind::Gouge).unwrap();
         assert!((g.depth - 1.0).abs() < 1e-9);
         assert!((g.at.z - 4.0).abs() < 1e-9);
+    }
+
+    /// A 50 x 20 part, top at 10, with a slot along X at Y10, floor 5, `half` either side
+    /// of the centre line; and the stock, a full block. Cell centres fall 2.998 from the
+    /// centre line, just inside a 6 mm tool's side.
+    fn slot_fields(half: f64) -> (HeightField, HeightField) {
+        let mut part = HeightField::new(v2(-0.05, -0.052), v2(50.0, 20.0), 0.1).unwrap();
+        for j in 0..part.ny {
+            for i in 0..part.nx {
+                let c = part.center(i, j);
+                let in_slot = (c.y - 10.0).abs() <= half && c.x > 5.0 && c.x < 45.0;
+                part.z[j * part.nx + i] = if in_slot { 5.0 } else { 10.0 };
+            }
+        }
+        let mut stock = part.clone();
+        for z in stock.z.iter_mut() {
+            *z = 10.0;
+        }
+        (stock, part)
+    }
+
+    fn slot_pass() -> Toolpath {
+        let mut tp = Toolpath::new();
+        tp.start = Some(v3(10.0, 10.0, 20.0));
+        tp.rapid(v3(10.0, 10.0, 11.0));
+        tp.line(v3(10.0, 10.0, 5.0), MoveKind::Entry, 100.0);
+        tp.line(v3(40.0, 10.0, 5.0), MoveKind::Cut, 300.0);
+        tp.rapid(v3(40.0, 10.0, 20.0));
+        tp
+    }
+
+    #[test]
+    fn a_tool_as_wide_as_the_slot_touches_its_walls_without_gouging() {
+        // The part's slot is 0.005 narrower each side than the 6 mm tool, as a faceted
+        // curved wall is: material 0.002 inside the tool's side, under the 0.02 tolerance.
+        let (mut stock, part) = slot_fields(2.995);
+        assert_eq!(part.at(v2(25.0, 12.998)), 10.0);
+        let tool = Tool::flat_end_mill(1, 6.0, 3);
+        let rep = simulate(&slot_pass(), &tool, &mut stock, Some(&part), 0.02).unwrap();
+        assert_eq!(rep.count(SimFindingKind::Gouge), 0, "{:?}", rep.findings);
+        // The tool still cuts there: the stock is down to the floor.
+        assert_eq!(stock.at(v2(25.0, 12.998)), 5.0);
+        // With no tolerance the same contact is a gouge, as before.
+        let (mut stock, part) = slot_fields(2.995);
+        let rep = simulate(&slot_pass(), &tool, &mut stock, Some(&part), 0.0).unwrap();
+        assert!(rep.count(SimFindingKind::Gouge) > 0);
+    }
+
+    #[test]
+    fn a_tool_wider_than_the_slot_gouges_its_walls() {
+        // 0.1 too narrow each side: five times the tolerance, a real gouge 5 deep.
+        let (mut stock, part) = slot_fields(2.9);
+        let tool = Tool::flat_end_mill(1, 6.0, 3);
+        let rep = simulate(&slot_pass(), &tool, &mut stock, Some(&part), 0.02).unwrap();
+        let g = rep.findings.iter().find(|f| f.kind == SimFindingKind::Gouge).unwrap();
+        assert!((g.depth - 5.0).abs() < 1e-9, "{:?}", g);
     }
 
     #[test]
