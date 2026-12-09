@@ -57,6 +57,8 @@ carry their face's name and exact surface. The rules are few, so they can be che
   every loop is an open floor (a step), cleared from the stock outline around the section.
   Loops that are recognised holes are left to drilling. The pocket's top is the top of its
   walls; walls that are not vertical are reported, since a 2.5D path cannot follow them.
+  A cylindrical wall is judged by its exact axis, since its facets lean slightly where its
+  edge is curved in height (a keyway's round end meeting a round bar).
 
 Not yet recognised: slots open on one side as their own feature (they appear as open
 floors), chamfers and fillets between floor and wall, threads, and features on faces not
