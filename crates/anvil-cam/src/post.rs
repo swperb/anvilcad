@@ -601,12 +601,39 @@ impl Writer<'_> {
     }
 
     fn block(&mut self, name: &str, lines: &[String], vars: &BTreeMap<&str, String>) -> Result<()> {
+        self.block_skipping(name, lines, vars, &[])
+    }
+
+    /// Writes a block, leaving out any line whose text is exactly one of `skip`.
+    fn block_skipping(
+        &mut self,
+        name: &str,
+        lines: &[String],
+        vars: &BTreeMap<&str, String>,
+        skip: &[String],
+    ) -> Result<()> {
         for l in lines {
             let parts = parse_template(l, name)?;
             let text = expand(&parts, vars);
+            if skip.contains(&text) {
+                continue;
+            }
             self.line(&text)?;
         }
         Ok(())
+    }
+
+    /// The text of a one-line block, or `None` when the block is empty or longer.
+    fn single_line(
+        &self,
+        name: &str,
+        lines: &[String],
+        vars: &BTreeMap<&str, String>,
+    ) -> Result<Option<String>> {
+        match lines {
+            [l] => Ok(Some(expand(&parse_template(l, name)?, vars))),
+            _ => Ok(None),
+        }
     }
 
     fn axes(&self, to: Vec3) -> String {
@@ -821,6 +848,12 @@ pub fn generate(def: &PostDefinition, toolpath: &Toolpath, settings: &ProgramSet
         w.line("%")?;
     }
     w.block("program_start", &def.blocks.program_start, &vars)?;
+    // What this program has already set, so a stop that changes nothing is not written again
+    // (#259). Both start unknown, and become unknown again after a block a control may use
+    // to change them itself (a tool change, an operator stop). A block is skipped only when
+    // this program wrote the same state before, so a needed stop is never left out.
+    let mut spindle_stopped = false;
+    let mut coolant: Option<Coolant> = None;
     for it in &toolpath.items {
         match it {
             Item::ToolChange { tool, name } => {
@@ -841,6 +874,8 @@ pub fn generate(def: &PostDefinition, toolpath: &Toolpath, settings: &ProgramSet
                 w.pos = None;
                 w.motion = None;
                 w.feed = None;
+                spindle_stopped = false;
+                coolant = None;
             }
             Item::Spindle { rpm, dir } => {
                 let rpm = rpm.round();
@@ -853,15 +888,32 @@ pub fn generate(def: &PostDefinition, toolpath: &Toolpath, settings: &ProgramSet
                 v.insert("rpm", format!("{rpm:.0}"));
                 v.insert("spindle_code", w.code('M', if *dir == SpindleDir::Clockwise { 3 } else { 4 }));
                 w.block("spindle_on", &def.blocks.spindle_on, &v)?;
+                spindle_stopped = false;
+                // A post may turn coolant on with the spindle, so its state is unknown again.
+                coolant = None;
             }
-            Item::SpindleStop => w.block("spindle_off", &def.blocks.spindle_off, &vars)?,
+            Item::SpindleStop => {
+                if !spindle_stopped {
+                    w.block("spindle_off", &def.blocks.spindle_off, &vars)?;
+                    spindle_stopped = !def.blocks.spindle_off.is_empty();
+                }
+            }
             Item::Coolant(c) => {
                 let (name, lines) = match c {
                     Coolant::Flood => ("coolant_flood", &def.blocks.coolant_flood),
                     Coolant::Mist => ("coolant_mist", &def.blocks.coolant_mist),
                     Coolant::Off => ("coolant_off", &def.blocks.coolant_off),
                 };
-                w.block(name, lines, &vars)?;
+                if coolant != Some(*c) {
+                    w.block(name, lines, &vars)?;
+                    // An empty block changes nothing, so the state is no better known than before.
+                    coolant = if lines.is_empty() { None } else { Some(*c) };
+                }
+            }
+            Item::OptionalStop => {
+                w.item(it)?;
+                spindle_stopped = false;
+                coolant = None;
             }
             Item::Move(m) => {
                 if let Some(f) = m.feed
@@ -879,7 +931,18 @@ pub fn generate(def: &PostDefinition, toolpath: &Toolpath, settings: &ProgramSet
             other => w.item(other)?,
         }
     }
-    w.block("program_end", &def.blocks.program_end, &vars)?;
+    // The end block usually stops the spindle and coolant again in case the tool path did
+    // not; leave out those lines when the program has just stopped them.
+    let mut skip = Vec::new();
+    if spindle_stopped && let Some(t) = w.single_line("spindle_off", &def.blocks.spindle_off, &vars)? {
+        skip.push(t);
+    }
+    if coolant == Some(Coolant::Off)
+        && let Some(t) = w.single_line("coolant_off", &def.blocks.coolant_off, &vars)?
+    {
+        skip.push(t);
+    }
+    w.block_skipping("program_end", &def.blocks.program_end, &vars, &skip)?;
     if def.format.percent {
         w.line("%")?;
     }
@@ -908,6 +971,87 @@ mod tests {
         assert!(parse_template("G0 {x", "program_start").is_err());
         assert!(parse_template("{{literal}}", "program_start").is_ok());
         assert!(parse_template("{../../etc}", "program_start").is_err());
+    }
+
+    use crate::toolpath::MoveKind;
+    use anvil_kernel::v3;
+
+    fn linuxcnc() -> PostDefinition {
+        let (_, text) = bundled()[1];
+        PostDefinition::from_toml(text).unwrap()
+    }
+
+    /// The program's lines without their N numbers.
+    fn lines(p: &Program) -> Vec<String> {
+        p.text
+            .lines()
+            .filter(|l| *l != "%")
+            .map(|l| match l.split_once(' ') {
+                Some((n, rest)) if n.starts_with('N') => rest.to_string(),
+                _ => l.to_string(),
+            })
+            .collect()
+    }
+
+    fn one_tool(tp: &mut Toolpath, tool: u32) {
+        tp.push(Item::ToolChange { tool, name: "MILL".into() });
+        tp.push(Item::Spindle { rpm: 3000.0, dir: SpindleDir::Clockwise });
+        tp.push(Item::Coolant(Coolant::Flood));
+        tp.rapid(v3(0.0, 0.0, 5.0));
+        tp.line(v3(10.0, 0.0, -1.0), MoveKind::Cut, 300.0);
+    }
+
+    #[test]
+    fn a_stop_already_in_effect_is_not_written_again() {
+        // #259: the tool path stops the spindle twice and the end block stops it again.
+        let mut tp = Toolpath::new();
+        one_tool(&mut tp, 1);
+        tp.push(Item::Coolant(Coolant::Off));
+        tp.push(Item::SpindleStop);
+        tp.push(Item::SpindleStop);
+        tp.push(Item::Coolant(Coolant::Off));
+        let p = generate(&linuxcnc(), &tp, &ProgramSettings::default()).unwrap();
+        let l = lines(&p);
+        let tail: Vec<&str> = l.iter().rev().take(4).rev().map(String::as_str).collect();
+        assert_eq!(tail, ["G1 X10.0000 Z-1.0000 F300.0", "M9", "M5", "M2"], "{}", p.text);
+    }
+
+    #[test]
+    fn the_end_block_stops_what_the_tool_path_left_running() {
+        let mut tp = Toolpath::new();
+        one_tool(&mut tp, 1);
+        let p = generate(&linuxcnc(), &tp, &ProgramSettings::default()).unwrap();
+        let l = lines(&p);
+        let tail: Vec<&str> = l.iter().rev().take(3).rev().map(String::as_str).collect();
+        assert_eq!(tail, ["M5", "M9", "M2"], "{}", p.text);
+    }
+
+    #[test]
+    fn spindle_and_coolant_are_restated_after_a_tool_change() {
+        // The tool change may stop both, so the next tool's stops are written in full.
+        let mut tp = Toolpath::new();
+        one_tool(&mut tp, 1);
+        tp.push(Item::Coolant(Coolant::Off));
+        tp.push(Item::SpindleStop);
+        one_tool(&mut tp, 2);
+        tp.push(Item::Coolant(Coolant::Off));
+        tp.push(Item::SpindleStop);
+        let p = generate(&linuxcnc(), &tp, &ProgramSettings::default()).unwrap();
+        let l = lines(&p);
+        let count = |c: &str| l.iter().filter(|x| x.as_str() == c).count();
+        assert_eq!((count("M5"), count("M9"), count("M8")), (2, 2, 2), "{}", p.text);
+    }
+
+    #[test]
+    fn a_coolant_already_on_is_not_turned_on_again() {
+        let mut tp = Toolpath::new();
+        one_tool(&mut tp, 1);
+        tp.push(Item::Coolant(Coolant::Flood));
+        tp.push(Item::Coolant(Coolant::Mist));
+        let p = generate(&linuxcnc(), &tp, &ProgramSettings::default()).unwrap();
+        let l = lines(&p);
+        let count = |c: &str| l.iter().filter(|x| x.as_str() == c).count();
+        assert_eq!((count("M8"), count("M7"), count("M9")), (1, 1, 1), "{}", p.text);
     }
 
     #[test]
