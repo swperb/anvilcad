@@ -1,9 +1,13 @@
 //! Drilling cycles from recognised holes.
 //!
 //! Holes with the same diameter, top and depth share one cycle, visited in
-//! nearest-neighbour order. The cycle follows common shop practice: straight drilling
-//! to three diameters deep, chip-breaking pecks to six, full-retract pecks beyond, with
-//! one diameter per peck. Through holes are drilled past the bottom by the drill point
+//! nearest-neighbour order. By default the cycle follows common shop practice: straight
+//! drilling to three diameters deep, chip-breaking pecks to six, full-retract pecks
+//! beyond, with one diameter per peck. The parameters may choose the cycle and the peck
+//! instead, and [`pecking_for`] gives the starting choice for a material: gummy and
+//! work-hardening metals (stainless steels, titanium) pack their chips into the flutes,
+//! so past three diameters they peck a quarter of a diameter at a time with a full
+//! retract that clears the chips and lets coolant reach the point. Through holes are drilled past the bottom by the drill point
 //! plus 1 mm so the full diameter breaks through; blind holes are drilled to full
 //! diameter at the recognised depth, so the point goes deeper by its own length (an
 //! error is returned if that would break out of the part, and the simulator reports it
@@ -16,13 +20,45 @@
 
 use crate::error::{CamError, Result, finite, positive};
 use crate::features::HoleFeature;
-use crate::tool::Tool;
+use crate::tool::{MaterialGroup, Tool};
 use crate::toolpath::{CycleKind, DrillCycle};
 use anvil_kernel::Vec2;
 use serde::{Deserialize, Serialize};
 
 /// How far any drill may differ from the hole it makes (mm).
 pub const DRILL_FIT: f64 = 0.05;
+
+/// The shortest peck allowed (mm). Shorter pecks take thousands of strokes per hole.
+pub const MIN_PECK: f64 = 0.1;
+
+/// How a drill clears its chips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pecking {
+    /// Straight to three diameters deep, chip-breaking pecks to six, full-retract pecks
+    /// beyond.
+    #[default]
+    ByDepth,
+    /// Straight to three diameters deep, full-retract pecks beyond. For materials whose
+    /// chips pack into the flutes.
+    ByDepthFullRetract,
+    /// Straight to depth (G81 style).
+    Straight,
+    /// A short retract after each peck to break the chip (G73 style).
+    ChipBreak,
+    /// Out to the retract plane after each peck to clear the chips (G83 style).
+    FullRetract,
+}
+
+/// The starting pecking style and peck depth (mm, zero for one diameter) for drilling
+/// `material` with a drill of `diameter`.
+pub fn pecking_for(material: MaterialGroup, diameter: f64) -> (Pecking, f64) {
+    match material {
+        MaterialGroup::Stainless | MaterialGroup::Titanium => {
+            (Pecking::ByDepthFullRetract, (0.25 * diameter).max(MIN_PECK))
+        }
+        _ => (Pecking::ByDepth, 0.0),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DrillParams {
@@ -38,11 +74,25 @@ pub struct DrillParams {
     /// differ by (mm). Zero unless an undersize hole is wanted.
     #[serde(default)]
     pub max_undersize: f64,
+    /// How the drill clears its chips.
+    #[serde(default)]
+    pub pecking: Pecking,
+    /// Depth of each peck (mm); zero for one drill diameter. At least [`MIN_PECK`] otherwise.
+    #[serde(default)]
+    pub peck: f64,
 }
 
 impl DrillParams {
     pub fn new(feed: f64, safe_z: f64) -> DrillParams {
-        DrillParams { feed, r_clearance: 2.0, safe_z, breakthrough: 1.0, max_undersize: 0.0 }
+        DrillParams {
+            feed,
+            r_clearance: 2.0,
+            safe_z,
+            breakthrough: 1.0,
+            max_undersize: 0.0,
+            pecking: Pecking::ByDepth,
+            peck: 0.0,
+        }
     }
 }
 
@@ -65,6 +115,13 @@ pub fn drill_holes(
     finite("safe Z", p.safe_z)?;
     crate::error::non_negative("breakthrough", p.breakthrough)?;
     crate::error::non_negative("largest undersize", p.max_undersize)?;
+    crate::error::non_negative("peck", p.peck)?;
+    if p.peck > 0.0 && p.peck < MIN_PECK {
+        return Err(CamError::InvalidParameter {
+            name: "peck",
+            reason: format!("must be zero (one drill diameter) or at least {MIN_PECK} mm"),
+        });
+    }
     let mut groups: Vec<(f64, f64, bool, Vec<Vec2>)> = Vec::new();
     for h in holes {
         if tool.diameter > h.diameter + DRILL_FIT {
@@ -121,15 +178,19 @@ pub fn drill_holes(
         }
     }
     let d = tool.diameter;
+    let peck = if p.peck > 0.0 { p.peck } else { d };
     let mut out = Vec::new();
     for (top, z, _, pts) in groups {
         let depth = top - z;
-        let kind = if depth <= 3.0 * d {
-            CycleKind::Drill
-        } else if depth <= 6.0 * d {
-            CycleKind::ChipBreak { peck: d }
-        } else {
-            CycleKind::Peck { peck: d }
+        let kind = match p.pecking {
+            Pecking::ByDepth if depth <= 3.0 * d => CycleKind::Drill,
+            Pecking::ByDepth if depth <= 6.0 * d => CycleKind::ChipBreak { peck },
+            Pecking::ByDepth => CycleKind::Peck { peck },
+            Pecking::ByDepthFullRetract if depth <= 3.0 * d => CycleKind::Drill,
+            Pecking::ByDepthFullRetract => CycleKind::Peck { peck },
+            Pecking::Straight => CycleKind::Drill,
+            Pecking::ChipBreak => CycleKind::ChipBreak { peck },
+            Pecking::FullRetract => CycleKind::Peck { peck },
         };
         out.push(DrillCycle {
             kind,
@@ -239,5 +300,48 @@ mod tests {
             drill_holes(&holes, &Tool::flat_end_mill(1, 6.0, 3), &DrillParams::new(150.0, 30.0), 0.0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pecking_and_peck_follow_the_parameters() {
+        let drill = Tool::drill(3, 12.7);
+        // 50.8 mm through: past the point and breakthrough, deeper than 4 diameters.
+        let holes = vec![hole(0.0, 0.0, 12.7, 50.8, 0.0, true)];
+        let kind = |pecking: Pecking, peck: f64| {
+            let mut p = DrillParams::new(150.0, 60.0);
+            p.pecking = pecking;
+            p.peck = peck;
+            drill_holes(&holes, &drill, &p, 0.0).map(|c| c[0].kind)
+        };
+        // Today's rule is the default: chip-breaking pecks of one diameter.
+        assert_eq!(kind(Pecking::ByDepth, 0.0).unwrap(), CycleKind::ChipBreak { peck: 12.7 });
+        assert_eq!(kind(Pecking::ByDepthFullRetract, 3.175).unwrap(), CycleKind::Peck { peck: 3.175 });
+        assert_eq!(kind(Pecking::Straight, 3.0).unwrap(), CycleKind::Drill);
+        assert_eq!(kind(Pecking::ChipBreak, 2.0).unwrap(), CycleKind::ChipBreak { peck: 2.0 });
+        assert_eq!(kind(Pecking::FullRetract, 0.0).unwrap(), CycleKind::Peck { peck: 12.7 });
+        assert!(kind(Pecking::FullRetract, 0.05).is_err());
+        assert!(kind(Pecking::FullRetract, -1.0).is_err());
+        assert!(kind(Pecking::FullRetract, f64::NAN).is_err());
+
+        // A hole up to three diameters deep is drilled straight by either depth rule.
+        let shallow = vec![hole(0.0, 0.0, 12.7, 20.0, 0.0, true)];
+        let mut p = DrillParams::new(150.0, 60.0);
+        p.pecking = Pecking::ByDepthFullRetract;
+        assert_eq!(drill_holes(&shallow, &drill, &p, 0.0).unwrap()[0].kind, CycleKind::Drill);
+    }
+
+    #[test]
+    fn gummy_metals_peck_a_quarter_diameter_with_full_retract() {
+        assert_eq!(pecking_for(MaterialGroup::Stainless, 12.7), (Pecking::ByDepthFullRetract, 3.175));
+        assert_eq!(pecking_for(MaterialGroup::Titanium, 8.0), (Pecking::ByDepthFullRetract, 2.0));
+        assert_eq!(pecking_for(MaterialGroup::Aluminum, 12.7), (Pecking::ByDepth, 0.0));
+        assert_eq!(pecking_for(MaterialGroup::AlloySteel, 12.7), (Pecking::ByDepth, 0.0));
+    }
+
+    #[test]
+    fn parameters_saved_before_pecking_load_with_todays_rule() {
+        let old = r#"{"feed":150.0,"r_clearance":2.0,"safe_z":30.0,"breakthrough":1.0}"#;
+        let p: DrillParams = serde_json::from_str(old).unwrap();
+        assert_eq!((p.pecking, p.peck), (Pecking::ByDepth, 0.0));
     }
 }
