@@ -284,3 +284,66 @@ fn a_hole_without_a_drill_of_its_size_is_drilled_undersize_and_noted() {
     assert!(ops.is_empty(), "{ops:?}");
     assert!(rec.notes.iter().any(|n| n.contains("left undrilled")), "{:?}", rec.notes);
 }
+
+#[test]
+fn holes_are_spotted_before_drilling_when_the_library_has_a_spot_drill() {
+    // #257: the 6 mm through hole of `part()` without its pockets, with a 10 mm 90 degree
+    // spot drill in the library.
+    let base = block(v3(0.0, 0.0, 0.0), v3(80.0, 60.0, 20.0), 1).unwrap();
+    let part = base.subtract(&cylinder(v3(10.0, 10.0, -5.0), 3.0, 30.0, 4).unwrap());
+    let mut job = job();
+    job.tools.add(Tool::spot_drill(5, 10.0)).unwrap();
+    let stock = Stock { min: v3(0.0, 0.0, 0.0), max: v3(80.0, 60.0, 20.0) };
+    let (ops, rec) = plan_operations(&job, &part, &stock, 30.0).unwrap();
+    let names: Vec<&str> = ops.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["spot 6.00 mm", "drill 6.00 mm"], "{rec:?}");
+    assert_eq!((ops[0].tool, ops[1].tool), (5, 3));
+    assert!(!rec.notes.iter().any(|n| n.contains("spot")), "{:?}", rec.notes);
+    let setup = Setup {
+        name: "top".into(),
+        work_offset: 1,
+        origin: v3(0.0, 0.0, 0.0),
+        stock,
+        safe_z: 30.0,
+        operations: ops,
+    };
+    let out = build_setup(&job, &setup).unwrap();
+    assert_eq!(out.tool_sequence, vec![5, 3]);
+    // A 5.4 mm cone (nine tenths of the drill) with a 90 degree point is 2.7 mm deep.
+    let spot = out
+        .toolpath
+        .items
+        .iter()
+        .find_map(|it| if let anvil_cam::toolpath::Item::Cycle(c) = it { Some(c.clone()) } else { None })
+        .unwrap();
+    assert_eq!(spot.kind, anvil_cam::toolpath::CycleKind::Drill);
+    assert!((spot.z - (20.0 - 2.7)).abs() < 1e-9, "{}", spot.z);
+
+    // The spot cuts nothing the part keeps: every bundled post's program certifies.
+    let stock_f = HeightField::block(v2(0.0, 0.0), v2(80.0, 60.0), 20.0, 0.25, 20.0).unwrap();
+    let part_f = HeightField::from_solid(&part, &stock_f);
+    for (name, text) in bundled() {
+        let post = PostDefinition::from_toml(text).unwrap();
+        let program = generate(&post, &out.toolpath, &ProgramSettings::default()).unwrap();
+        let m = &post.machine;
+        let opts = VerifyOptions {
+            work_offset: v3((m.x[0] + m.x[1]) * 0.5 - 40.0, (m.y[0] + m.y[1]) * 0.5 - 30.0, m.z[1] - 40.0),
+            start: None,
+        };
+        let cert = certify(
+            &program.text,
+            &post,
+            &opts,
+            &job.tools,
+            &out.tool_sequence,
+            &SimInputs { stock: &stock_f, part: Some(&part_f), tol: 0.02 },
+        )
+        .unwrap();
+        assert!(cert.safe, "{name}: {:?}", cert.reasons);
+    }
+
+    // Without a spot drill the holes are drilled straight away, and the notes say so.
+    let (ops, rec) = plan_operations(&self::job(), &part, &stock, 30.0).unwrap();
+    assert_eq!(ops.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["drill 6.00 mm"]);
+    assert!(rec.notes.iter().any(|n| n.contains("no spot drill")), "{:?}", rec.notes);
+}

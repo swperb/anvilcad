@@ -13,6 +13,11 @@
 //! error is returned if that would break out of the part, and the simulator reports it
 //! as a gouge if the model has a flat-bottomed hole).
 //!
+//! A spot drill starts each hole first, so the drill does not walk on a rough or curved
+//! surface: [`spot_holes`] cuts a cone at the hole's top. The plan spots to a cone a
+//! little smaller than the drill ([`spot_diameter`]): the drill's lips meet the cone's
+//! rim and centre on it, and no chamfer is cut that the part does not have.
+//!
 //! A drill makes a hole its own size. It must be within 0.05 mm of the hole, unless the
 //! parameters allow it to be smaller by a stated amount: a shop drilling a 0.51 in hole
 //! with a 1/2 in drill, to ream or accept later, asks for that undersize on purpose. A
@@ -205,6 +210,94 @@ pub fn drill_holes(
     Ok(out)
 }
 
+/// Parameters of a spot drilling operation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpotParams {
+    /// Feed, mm/min.
+    pub feed: f64,
+    /// Height of the retract plane above each hole's top.
+    pub r_clearance: f64,
+    /// Height for moves between holes.
+    pub safe_z: f64,
+    /// Diameter of the cone at the hole's top (mm). No larger than the holes.
+    pub diameter: f64,
+}
+
+impl SpotParams {
+    pub fn new(feed: f64, safe_z: f64, diameter: f64) -> SpotParams {
+        SpotParams { feed, r_clearance: 2.0, safe_z, diameter }
+    }
+}
+
+/// The spot diameter for a hole drilled with a drill of `drill_diameter`: nine tenths of
+/// it, and at least 0.2 mm under it, but never under half of it.
+pub fn spot_diameter(drill_diameter: f64) -> f64 {
+    (0.9 * drill_diameter).min(drill_diameter - 0.2).max(0.5 * drill_diameter)
+}
+
+/// A spotting cycle (feed to depth, rapid out) per group of holes with the same top.
+/// Fails if the tool is not a spot drill, if the spot is wider than the tool or than a
+/// hole, or if the parameters are not valid.
+pub fn spot_holes(holes: &[HoleFeature], tool: &Tool, p: &SpotParams) -> Result<Vec<DrillCycle>> {
+    tool.validate()?;
+    let crate::tool::ToolShape::Spot { point_angle } = tool.shape else {
+        return Err(CamError::InvalidParameter {
+            name: "tool",
+            reason: "spotting needs a spot drill".into(),
+        });
+    };
+    positive("feed", p.feed)?;
+    positive("retract clearance", p.r_clearance)?;
+    finite("safe Z", p.safe_z)?;
+    positive("spot diameter", p.diameter)?;
+    if p.diameter > tool.diameter {
+        return Err(CamError::InvalidParameter {
+            name: "spot diameter",
+            reason: format!(
+                "a {:.2} mm spot is wider than the {:.2} mm spot drill; choose a larger spot drill",
+                p.diameter, tool.diameter
+            ),
+        });
+    }
+    // Depth of the cone: its radius over the tangent of half the point angle.
+    let depth = 0.5 * p.diameter / (0.5 * point_angle.to_radians()).tan();
+    let mut groups: Vec<(f64, Vec<Vec2>)> = Vec::new();
+    for h in holes {
+        if p.diameter > h.diameter {
+            return Err(CamError::InvalidParameter {
+                name: "spot diameter",
+                reason: format!(
+                    "a {:.2} mm spot is wider than the {:.2} mm hole and would cut a chamfer the part \
+                     does not have",
+                    p.diameter, h.diameter
+                ),
+            });
+        }
+        if h.top + p.r_clearance > p.safe_z {
+            return Err(CamError::InvalidParameter {
+                name: "safe Z",
+                reason: "must be above the retract plane".into(),
+            });
+        }
+        match groups.iter_mut().find(|g| (g.0 - h.top).abs() < 1e-6) {
+            Some(g) => g.1.push(h.center),
+            None => groups.push((h.top, vec![h.center])),
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(top, pts)| DrillCycle {
+            kind: CycleKind::Drill,
+            points: nearest_order(pts),
+            top,
+            r_plane: top + p.r_clearance,
+            z: top - depth,
+            clearance: p.safe_z,
+            feed: p.feed,
+        })
+        .collect())
+}
+
 /// Visits points in nearest-neighbour order from the first.
 fn nearest_order(mut pts: Vec<Vec2>) -> Vec<Vec2> {
     let mut out = Vec::with_capacity(pts.len());
@@ -343,5 +436,45 @@ mod tests {
         let old = r#"{"feed":150.0,"r_clearance":2.0,"safe_z":30.0,"breakthrough":1.0}"#;
         let p: DrillParams = serde_json::from_str(old).unwrap();
         assert_eq!((p.pecking, p.peck), (Pecking::ByDepth, 0.0));
+    }
+
+    #[test]
+    fn spots_are_cones_a_little_smaller_than_the_drill() {
+        assert!((spot_diameter(12.7) - 11.43).abs() < 1e-12);
+        assert!((spot_diameter(1.0) - 0.8).abs() < 1e-12);
+        assert!((spot_diameter(0.3) - 0.15).abs() < 1e-12);
+
+        let spot = Tool::spot_drill(5, 16.0);
+        let holes = vec![hole(10.0, 10.0, 12.7, 20.0, 0.0, true), hole(40.0, 10.0, 12.7, 20.0, 0.0, true)];
+        let c = spot_holes(&holes, &spot, &SpotParams::new(100.0, 30.0, 11.43)).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].kind, CycleKind::Drill);
+        assert_eq!(c[0].points.len(), 2);
+        // A 90 degree point: as deep as the cone's radius.
+        assert!((c[0].z - (20.0 - 5.715)).abs() < 1e-9, "{}", c[0].z);
+        assert!((c[0].r_plane - 22.0).abs() < 1e-12);
+
+        // A 120 degree point is shallower: r / tan(60 degrees).
+        let mut wide = spot.clone();
+        wide.shape = crate::tool::ToolShape::Spot { point_angle: 120.0 };
+        let c = spot_holes(&holes, &wide, &SpotParams::new(100.0, 30.0, 11.43)).unwrap();
+        assert!((c[0].z - (20.0 - 5.715 / 3f64.sqrt())).abs() < 1e-9, "{}", c[0].z);
+    }
+
+    #[test]
+    fn bad_spots_are_errors() {
+        let holes = vec![hole(10.0, 10.0, 6.0, 20.0, 0.0, true)];
+        let p = SpotParams::new(100.0, 30.0, 5.4);
+        // Not a spot drill.
+        assert!(spot_holes(&holes, &Tool::drill(3, 6.0), &p).is_err());
+        // Wider than the spot drill, or than the hole (a chamfer the part does not have).
+        assert!(spot_holes(&holes, &Tool::spot_drill(5, 4.0), &p).is_err());
+        let wide = SpotParams::new(100.0, 30.0, 6.5);
+        let e = spot_holes(&holes, &Tool::spot_drill(5, 10.0), &wide).unwrap_err();
+        assert!(e.to_string().contains("chamfer"), "{e}");
+        // Bad numbers, and a safe Z under the retract plane.
+        assert!(spot_holes(&holes, &Tool::spot_drill(5, 10.0), &SpotParams::new(100.0, 30.0, 0.0)).is_err());
+        assert!(spot_holes(&holes, &Tool::spot_drill(5, 10.0), &SpotParams::new(-1.0, 30.0, 5.4)).is_err());
+        assert!(spot_holes(&holes, &Tool::spot_drill(5, 10.0), &SpotParams::new(100.0, 21.0, 5.4)).is_err());
     }
 }

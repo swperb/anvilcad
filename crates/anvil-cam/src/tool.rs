@@ -130,6 +130,17 @@ impl Tool {
         }
     }
 
+    /// A carbide spot drill with a 90 degree point.
+    pub fn spot_drill(number: u32, diameter: f64) -> Tool {
+        Tool {
+            name: format!("{diameter} mm spot drill"),
+            shape: ToolShape::Spot { point_angle: 90.0 },
+            flute_length: 2.0 * diameter,
+            stickout: 4.0 * diameter,
+            ..Tool::drill(number, diameter)
+        }
+    }
+
     pub fn radius(&self) -> f64 {
         self.diameter * 0.5
     }
@@ -403,6 +414,16 @@ impl ToolLibrary {
             .max_by(|a, b| a.diameter.total_cmp(&b.diameter))
     }
 
+    /// The spot drill for a spot of `diameter`: the smallest at least that wide, or the
+    /// largest when none is.
+    pub fn spot_drill_for(&self, diameter: f64) -> Option<&Tool> {
+        let spots = || self.tools.iter().filter(|t| matches!(t.shape, ToolShape::Spot { .. }));
+        spots()
+            .filter(|t| t.diameter >= diameter)
+            .min_by(|a, b| a.diameter.total_cmp(&b.diameter))
+            .or_else(|| spots().max_by(|a, b| a.diameter.total_cmp(&b.diameter)))
+    }
+
     /// A drill within `tol` of `diameter`.
     pub fn drill_for(&self, diameter: f64, tol: f64) -> Option<&Tool> {
         self.tools
@@ -415,6 +436,21 @@ impl ToolLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spot_drill_for_takes_the_smallest_wide_enough() {
+        let mut lib = ToolLibrary::default();
+        assert!(lib.spot_drill_for(5.0).is_none());
+        lib.add(Tool::drill(1, 12.0)).unwrap();
+        assert!(lib.spot_drill_for(5.0).is_none(), "a drill is not a spot drill");
+        lib.add(Tool::spot_drill(2, 6.0)).unwrap();
+        lib.add(Tool::spot_drill(3, 12.0)).unwrap();
+        lib.add(Tool::spot_drill(4, 16.0)).unwrap();
+        assert_eq!(lib.spot_drill_for(5.0).map(|t| t.number), Some(2));
+        assert_eq!(lib.spot_drill_for(11.43).map(|t| t.number), Some(3));
+        // None wide enough: the largest.
+        assert_eq!(lib.spot_drill_for(20.0).map(|t| t.number), Some(4));
+    }
 
     fn lib_material(name: &str) -> Material {
         Material::library().into_iter().find(|m| m.name.contains(name)).unwrap()

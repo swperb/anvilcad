@@ -466,7 +466,8 @@ fn estimate(
             // width; counting it here keeps the v1 schema unchanged.
             Operation::Adaptive { .. } | Operation::Slot { .. } => OperationType::PocketClearing,
             Operation::Profile { .. } => OperationType::WallFinishing,
-            Operation::Drill { .. } => OperationType::Drilling,
+            // Spotting is part of making the holes.
+            Operation::Drill { .. } | Operation::Spot { .. } => OperationType::Drilling,
         };
         add(kind, minutes);
         if last_tool != Some(op.tool) {
