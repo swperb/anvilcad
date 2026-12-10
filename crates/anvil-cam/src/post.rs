@@ -889,6 +889,8 @@ pub fn generate(def: &PostDefinition, toolpath: &Toolpath, settings: &ProgramSet
                 v.insert("spindle_code", w.code('M', if *dir == SpindleDir::Clockwise { 3 } else { 4 }));
                 w.block("spindle_on", &def.blocks.spindle_on, &v)?;
                 spindle_stopped = false;
+                // A post may turn coolant on with the spindle, so its state is unknown again.
+                coolant = None;
             }
             Item::SpindleStop => {
                 if !spindle_stopped {
