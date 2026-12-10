@@ -266,6 +266,14 @@ fn a_hole_without_a_drill_of_its_size_is_drilled_undersize_and_noted() {
         .unwrap();
     assert_eq!(cycle.points.len(), 1);
     assert!((cycle.z - (-job.tools.get(3).unwrap().point_length() - 1.0)).abs() < 1e-9, "{}", cycle.z);
+    // 304 stainless, 4 diameters deep: full-retract pecks of a quarter diameter (#258).
+    assert_eq!(cycle.kind, anvil_cam::toolpath::CycleKind::Peck { peck: 3.175 });
+    let fadal = bundled().into_iter().find(|(n, _)| n.starts_with("fadal")).unwrap().1;
+    let program =
+        generate(&PostDefinition::from_toml(fadal).unwrap(), &out.toolpath, &ProgramSettings::default())
+            .unwrap();
+    let g83 = program.text.lines().find(|l| l.contains("G83")).expect("a G83 cycle");
+    assert!(g83.contains(" Q0.1250 "), "{g83}");
 
     // With only drills far from its size, the hole is left undrilled and the notes say so.
     let mut tools = ToolLibrary::default();

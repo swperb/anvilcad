@@ -16,14 +16,14 @@
 //! listed in `docs/cam/DESIGN.md`.
 
 use crate::adaptive::{AdaptiveParams, AdaptiveReport, adaptive_clear};
-use crate::drill::{DRILL_FIT, DrillParams, drill_holes};
+use crate::drill::{DRILL_FIT, DrillParams, drill_holes, pecking_for};
 use crate::error::{CamError, Result};
 use crate::facing::{FacingParams, facing};
 use crate::features::{HoleFeature, Recognized, recognize};
 use crate::geom::Region;
 use crate::profile::{ProfileParams, Side, profile};
 use crate::slot::{SlotParams, slot, slot_axis};
-use crate::tool::{ToolLibrary, cutting_data};
+use crate::tool::{MaterialGroup, ToolLibrary, cutting_data};
 use crate::toolpath::{Coolant, Item, SpindleDir, Toolpath};
 use anvil_kernel::{Solid, Vec2, Vec3, v2, v3};
 use anvil_model::material::Material;
@@ -352,6 +352,7 @@ pub fn plan_operations(
         let mut p = DrillParams::new(c.feed, safe_z);
         p.r_clearance = 2.0;
         p.max_undersize = under;
+        (p.pecking, p.peck) = pecking_for(MaterialGroup::of(&job.material), t.diameter);
         ops.push(OperationEntry {
             name: format!("drill {dia:.2} mm"),
             tool: t.number,
