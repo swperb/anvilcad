@@ -24,7 +24,7 @@ registry, and [ROADMAP.md](ROADMAP.md) for what comes next.
 | `facing` | Parallel passes across the stock top, entering from outside the stock, zig-zag or one way, in step-downs. |
 | `profile` | Contour finishing with cutter radius compensation done in CAM (the program holds tool-centre coordinates and needs no G41/G42), arcs kept exact, tangent lead-in and lead-out arcs placed only where they clear the walls, several radial passes and step-downs, climb milling. |
 | `slot` | Slots as wide as the cutter (keyways): recognising a slot outline and ramping along it in a zig-zag, then one level pass on the floor. |
-| `drill` | Drilling cycles from holes: drill, chip-break and full-retract peck by depth (or as the parameters choose, with a chosen peck), the starting choice per material, through holes past the bottom by the drill point plus 1 mm, holes grouped and ordered nearest-first. |
+| `drill` | Spotting and drilling cycles from holes: drill, chip-break and full-retract peck by depth (or as the parameters choose, with a chosen peck), the starting choice per material, through holes past the bottom by the drill point plus 1 mm, holes grouped and ordered nearest-first. |
 | `features` | Hole and pocket recognition from the part body. |
 | `tool` | Tools (flat, ball, bull nose, drill, spot drill), holders, tool library, cutting data by material group, chip-thinning factor. |
 | `job` | Jobs, setups (work offset, program zero, stock, safe height), operation lists, building a setup into one tool path, and an automatic operation plan from the part. |
@@ -103,7 +103,12 @@ publish, and are labelled as such; a tool maker's figures for the actual tool go
    whose chips pack into the flutes, are drilled straight to three diameters and with
    full-retract pecks of a quarter diameter beyond (G83 Q0.125 for a 1/2 in drill); other
    materials keep the depth rule, with one diameter per peck. Both are parameters of the
-   operation and can be changed.
+   operation and can be changed. When the library has a spot drill, each set of holes is
+   spotted first (G81) to a cone nine tenths of the drill's diameter (at least 0.2 mm
+   under it), so the drill centres on the cone's rim instead of walking on a curved or
+   rough surface, and no chamfer is cut that the part does not have. All spotting comes
+   before the drilling, so the spot drill is loaded once; without one, the notes say the
+   holes are drilled unspotted.
 
 Open floors and pockets with drafted walls are reported but not machined yet. The plan is
 editable: it is a plain list of operations.

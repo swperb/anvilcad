@@ -18,7 +18,7 @@ order. Items move to the README's "What works today" when they are in the code a
    from the side; counterbores and countersinks; floor fillets and chamfers; threaded and
    tapped holes from the hole feature once the CAD side has it; features on faces whose
    normal is not +Z (for indexed setups).
-5. **More drilling.** Spot drilling, tapping (G84) and boring cycles, hole-making chains
+5. **More drilling.** Tapping (G84) and boring cycles, hole-making chains
    (spot, drill, ream, tap) from hole types.
 6. **Posts.** More example posts (Haas-style, Heidenhain conversational is out of scope for
    the RS274 verifier), arc output in other planes, inverse time, and the verifier rules

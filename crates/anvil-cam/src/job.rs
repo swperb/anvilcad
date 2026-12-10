@@ -16,7 +16,9 @@
 //! listed in `docs/cam/DESIGN.md`.
 
 use crate::adaptive::{AdaptiveParams, AdaptiveReport, adaptive_clear};
-use crate::drill::{DRILL_FIT, DrillParams, drill_holes, pecking_for};
+use crate::drill::{
+    DRILL_FIT, DrillParams, SpotParams, drill_holes, pecking_for, spot_depth, spot_diameter, spot_holes,
+};
 use crate::error::{CamError, Result};
 use crate::facing::{FacingParams, facing};
 use crate::features::{HoleFeature, Recognized, recognize};
@@ -44,6 +46,11 @@ pub enum Operation {
     Drill {
         holes: Vec<HoleFeature>,
         params: DrillParams,
+    },
+    /// A cone at the top of each hole, to start a drill there.
+    Spot {
+        holes: Vec<HoleFeature>,
+        params: SpotParams,
     },
     /// A slot as wide as the tool, from end centre `a` to end centre `b`.
     Slot {
@@ -201,6 +208,24 @@ pub fn build_setup(job: &Job, setup: &Setup) -> Result<SetupOutput> {
                 }
                 t
             }
+            Operation::Spot { holes, params } => {
+                let holes: Vec<HoleFeature> = holes
+                    .iter()
+                    .map(|h| HoleFeature {
+                        center: h.center - d,
+                        top: z(h.top),
+                        bottom: z(h.bottom),
+                        ..h.clone()
+                    })
+                    .collect();
+                let mut q = params.clone();
+                q.safe_z = setup.safe_z;
+                let mut t = Toolpath::new();
+                for c in spot_holes(&holes, tool, &q)? {
+                    t.push(Item::Cycle(c));
+                }
+                t
+            }
         };
         tp.append(part);
     }
@@ -317,7 +342,10 @@ pub fn plan_operations(
             operation: Operation::Profile { region: pk.region.clone(), params: f },
         });
     }
-    // Drill holes, grouped by diameter.
+    // Drill holes, grouped by diameter, each set spotted first when the library has a spot
+    // drill. All the spotting comes before the drilling, to change tools once for it.
+    let mut spots = Vec::new();
+    let mut drills = Vec::new();
     let mut sizes: Vec<f64> = rec.holes.iter().map(|h| h.diameter).collect();
     sizes.sort_by(f64::total_cmp);
     sizes.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
@@ -348,12 +376,27 @@ pub fn plan_operations(
                 }
             },
         };
+        let want = spot_diameter(t.diameter);
+        if let Some(s) = job.tools.spot_drill_for(want) {
+            let c = cut(s.number)?;
+            // No deeper than the shallowest hole or the spot drill's flutes.
+            let room = holes.iter().map(|h| h.top - h.bottom).fold(s.flute_length, f64::min);
+            let fit = want * (room / spot_depth(want, s.point_angle())).min(1.0);
+            let p = SpotParams::new(c.feed, safe_z, fit.min(s.diameter));
+            spots.push(OperationEntry {
+                name: format!("spot {dia:.2} mm"),
+                tool: s.number,
+                rpm: c.rpm,
+                coolant: Coolant::Flood,
+                operation: Operation::Spot { holes: holes.clone(), params: p },
+            });
+        }
         let c = cut(t.number)?;
         let mut p = DrillParams::new(c.feed, safe_z);
         p.r_clearance = 2.0;
         p.max_undersize = under;
         (p.pecking, p.peck) = pecking_for(MaterialGroup::of(&job.material), t.diameter);
-        ops.push(OperationEntry {
+        drills.push(OperationEntry {
             name: format!("drill {dia:.2} mm"),
             tool: t.number,
             rpm: c.rpm,
@@ -361,6 +404,15 @@ pub fn plan_operations(
             operation: Operation::Drill { holes, params: p },
         });
     }
+    if !drills.is_empty() && spots.is_empty() {
+        rec.notes.push(
+            "no spot drill in the library: holes are drilled without spotting first, and a drill \
+             may walk on a curved or rough surface"
+                .into(),
+        );
+    }
+    ops.append(&mut spots);
+    ops.append(&mut drills);
     Ok((ops, rec))
 }
 
