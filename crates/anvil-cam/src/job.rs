@@ -16,7 +16,9 @@
 //! listed in `docs/cam/DESIGN.md`.
 
 use crate::adaptive::{AdaptiveParams, AdaptiveReport, adaptive_clear};
-use crate::drill::{DRILL_FIT, DrillParams, SpotParams, drill_holes, pecking_for, spot_diameter, spot_holes};
+use crate::drill::{
+    DRILL_FIT, DrillParams, SpotParams, drill_holes, pecking_for, spot_depth, spot_diameter, spot_holes,
+};
 use crate::error::{CamError, Result};
 use crate::facing::{FacingParams, facing};
 use crate::features::{HoleFeature, Recognized, recognize};
@@ -209,7 +211,12 @@ pub fn build_setup(job: &Job, setup: &Setup) -> Result<SetupOutput> {
             Operation::Spot { holes, params } => {
                 let holes: Vec<HoleFeature> = holes
                     .iter()
-                    .map(|h| HoleFeature { center: h.center - d, top: z(h.top), ..h.clone() })
+                    .map(|h| HoleFeature {
+                        center: h.center - d,
+                        top: z(h.top),
+                        bottom: z(h.bottom),
+                        ..h.clone()
+                    })
                     .collect();
                 let mut q = params.clone();
                 q.safe_z = setup.safe_z;
@@ -372,7 +379,10 @@ pub fn plan_operations(
         let want = spot_diameter(t.diameter);
         if let Some(s) = job.tools.spot_drill_for(want) {
             let c = cut(s.number)?;
-            let p = SpotParams::new(c.feed, safe_z, want.min(s.diameter));
+            // No deeper than the shallowest hole or the spot drill's flutes.
+            let room = holes.iter().map(|h| h.top - h.bottom).fold(s.flute_length, f64::min);
+            let fit = want * (room / spot_depth(want, s.point_angle())).min(1.0);
+            let p = SpotParams::new(c.feed, safe_z, fit.min(s.diameter));
             spots.push(OperationEntry {
                 name: format!("spot {dia:.2} mm"),
                 tool: s.number,

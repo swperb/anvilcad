@@ -141,6 +141,14 @@ impl Tool {
         }
     }
 
+    /// The point angle of a drill or spot drill (degrees); 180 for other tools.
+    pub fn point_angle(&self) -> f64 {
+        match self.shape {
+            ToolShape::Drill { point_angle } | ToolShape::Spot { point_angle } => point_angle,
+            _ => 180.0,
+        }
+    }
+
     pub fn radius(&self) -> f64 {
         self.diameter * 0.5
     }

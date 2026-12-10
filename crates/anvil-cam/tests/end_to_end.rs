@@ -347,3 +347,28 @@ fn holes_are_spotted_before_drilling_when_the_library_has_a_spot_drill() {
     assert_eq!(ops.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["drill 6.00 mm"]);
     assert!(rec.notes.iter().any(|n| n.contains("no spot drill")), "{:?}", rec.notes);
 }
+
+#[test]
+fn a_spot_is_made_smaller_to_stay_inside_a_shallow_hole() {
+    // A 6 mm blind hole 1.5 mm deep: the usual 5.4 mm, 2.7 mm deep cone would go under its
+    // floor, so the plan spots it to a 3 mm cone, 1.5 mm deep.
+    let base = block(v3(0.0, 0.0, 0.0), v3(80.0, 60.0, 20.0), 1).unwrap();
+    let part = base.subtract(&cylinder(v3(10.0, 10.0, 18.5), 3.0, 10.0, 4).unwrap());
+    let mut job = job();
+    job.tools.add(Tool::spot_drill(5, 10.0)).unwrap();
+    let stock = Stock { min: v3(0.0, 0.0, 0.0), max: v3(80.0, 60.0, 20.0) };
+    let (ops, rec) = plan_operations(&job, &part, &stock, 30.0).unwrap();
+    let Some(anvil_cam::job::Operation::Spot { params, .. }) = ops.first().map(|o| &o.operation) else {
+        panic!("{ops:?} {rec:?}")
+    };
+    assert!((params.diameter - 3.0).abs() < 1e-9, "{}", params.diameter);
+    let setup = Setup {
+        name: "top".into(),
+        work_offset: 1,
+        origin: v3(0.0, 0.0, 0.0),
+        stock,
+        safe_z: 30.0,
+        operations: ops,
+    };
+    build_setup(&job, &setup).unwrap();
+}

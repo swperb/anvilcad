@@ -235,9 +235,16 @@ pub fn spot_diameter(drill_diameter: f64) -> f64 {
     (0.9 * drill_diameter).min(drill_diameter - 0.2).max(0.5 * drill_diameter)
 }
 
+/// Depth of a spot of `diameter` cut by a spot drill with `point_angle` (degrees): the
+/// cone's radius over the tangent of half the angle.
+pub fn spot_depth(diameter: f64, point_angle: f64) -> f64 {
+    0.5 * diameter / (0.5 * point_angle.to_radians()).tan()
+}
+
 /// A spotting cycle (feed to depth, rapid out) per group of holes with the same top.
 /// Fails if the tool is not a spot drill, if the spot is wider than the tool or than a
-/// hole, or if the parameters are not valid.
+/// hole, deeper than a hole or than the tool's flutes, or if the parameters are not
+/// valid.
 pub fn spot_holes(holes: &[HoleFeature], tool: &Tool, p: &SpotParams) -> Result<Vec<DrillCycle>> {
     tool.validate()?;
     let crate::tool::ToolShape::Spot { point_angle } = tool.shape else {
@@ -259,8 +266,13 @@ pub fn spot_holes(holes: &[HoleFeature], tool: &Tool, p: &SpotParams) -> Result<
             ),
         });
     }
-    // Depth of the cone: its radius over the tangent of half the point angle.
-    let depth = 0.5 * p.diameter / (0.5 * point_angle.to_radians()).tan();
+    let depth = spot_depth(p.diameter, point_angle);
+    if depth > tool.flute_length {
+        return Err(CamError::Unreachable(format!(
+            "a {:.2} mm spot is {depth:.2} mm deep, deeper than the spot drill's flutes",
+            p.diameter
+        )));
+    }
     let mut groups: Vec<(f64, Vec<Vec2>)> = Vec::new();
     for h in holes {
         if p.diameter > h.diameter {
@@ -272,6 +284,15 @@ pub fn spot_holes(holes: &[HoleFeature], tool: &Tool, p: &SpotParams) -> Result<
                     p.diameter, h.diameter
                 ),
             });
+        }
+        // Deeper than the hole, the cone would cut below a blind hole's floor, or out of
+        // the part under it.
+        if depth > h.top - h.bottom + 1e-9 {
+            return Err(CamError::InvalidGeometry(format!(
+                "a {:.2} mm spot is {depth:.2} mm deep, deeper than the hole at ({:.2}, {:.2}); \
+                 spot it smaller",
+                p.diameter, h.center.x, h.center.y
+            )));
         }
         if h.top + p.r_clearance > p.safe_z {
             return Err(CamError::InvalidParameter {
@@ -476,5 +497,16 @@ mod tests {
         assert!(spot_holes(&holes, &Tool::spot_drill(5, 10.0), &SpotParams::new(100.0, 30.0, 0.0)).is_err());
         assert!(spot_holes(&holes, &Tool::spot_drill(5, 10.0), &SpotParams::new(-1.0, 30.0, 5.4)).is_err());
         assert!(spot_holes(&holes, &Tool::spot_drill(5, 10.0), &SpotParams::new(100.0, 21.0, 5.4)).is_err());
+        // A 90 degree cone of 18 mm is 9 mm deep: deeper than a 2 mm blind hole, so it would
+        // cut below its floor (and here out of the part).
+        let shallow = vec![hole(0.0, 0.0, 20.0, 8.0, 6.0, false)];
+        let e = spot_holes(&shallow, &Tool::spot_drill(5, 20.0), &SpotParams::new(100.0, 30.0, 18.0))
+            .unwrap_err();
+        assert!(e.to_string().contains("deeper than the hole"), "{e}");
+        assert!(spot_holes(&shallow, &Tool::spot_drill(5, 20.0), &SpotParams::new(100.0, 30.0, 4.0)).is_ok());
+        // Deeper than the spot drill's flutes.
+        let mut stubby = Tool::spot_drill(5, 10.0);
+        stubby.flute_length = 2.0;
+        assert!(spot_holes(&holes, &stubby, &p).is_err());
     }
 }
